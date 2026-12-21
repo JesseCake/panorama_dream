@@ -32,6 +32,8 @@ steps = 20
 [morph]
 strength = 0.30    # 0.2 = calm and steady, 0.4+ = restless and dreamy
 steps = 20
+settle = false     # true: things stay as they are once they've arrived; only the edge changes
+settle_band = 32   # px over which arriving content gradually locks in place
 
 [feedback]
 blur = 0.4

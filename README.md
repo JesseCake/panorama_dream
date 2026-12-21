@@ -422,7 +422,7 @@ to judge a LoRA.
 ```
 pd render SCENE.toml [--frames N] [--out DIR] [--drift VX VY | --wander]
           [--speed MIN MAX] [--cruise MIN MAX] [--ramp MIN MAX] [--pause MIN MAX]
-          [--resume | --overwrite]
+          [--settle] [--resume | --overwrite]
 ```
 
 | Option | Meaning |
@@ -437,6 +437,7 @@ pd render SCENE.toml [--frames N] [--out DIR] [--drift VX VY | --wander]
 | `--pause MIN MAX` | wander: seconds stopped between journeys |
 | `--resume` | continue an interrupted render from its last frame |
 | `--overwrite` | delete existing frames and start again |
+| `--settle` | content stops changing once it's on screen; see `morph.settle` |
 
 Output folder:
 
@@ -527,12 +528,15 @@ side and painted in by inpainting under a soft mask.
 ### `[morph]`: keeping the surface alive
 
 Every frame, the whole surface is lightly re-imagined so existing detail
-slowly evolves.
+slowly evolves. Turn on `settle` to have things stay exactly as they are once
+they've arrived, so only the edge where new surface forms keeps changing.
 
 | Setting | Default | Description |
 |---|---|---|
 | `strength` | `0.30` | **The main "feel" control.** The fraction of each frame re-imagined. 0.15–0.25 is calm: detail persists and drifts slowly. 0.3 is gently dreamlike. 0.4 and above is restless: shapes melt and reform quickly. |
 | `steps` | `20` | Diffusion steps for the morph. Only `strength × steps` are actually run per frame (6 at the defaults). |
+| `settle` | `false` | `false`: everything on screen keeps morphing. `true`: content stops changing once it has arrived. New surface still forms and evolves at the leading edge, then locks in place and only slides with the camera. Settled pixels are copied unchanged from frame to frame, so they don't soften or drift either. While a wandering camera is paused, the picture holds completely still and those frames cost almost nothing. `--settle` turns it on from the command line. |
+| `settle_band` | `32` | *settle:* px beyond the fill zone over which arriving content gradually locks, so there's no visible line where it freezes. With 0 it locks right at the edge of the fill zone; larger values let new content keep evolving a little longer after it appears. |
 
 ### `[feedback]`: the loop between frames
 

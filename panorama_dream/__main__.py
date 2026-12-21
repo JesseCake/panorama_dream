@@ -89,6 +89,9 @@ def cli():
                            help="wander: seconds to speed up, and to slow down")
     rendering.add_argument("--pause", type=float, nargs=2, metavar=("MIN", "MAX"),
                            help="wander: seconds stopped between journeys")
+    rendering.add_argument("--settle", action="store_true",
+                           help="content stops changing once it is on screen; only arriving "
+                                "areas form and evolve (morph.settle)")
     continuation = rendering.add_mutually_exclusive_group()
     continuation.add_argument("--resume", action="store_true", help="continue an interrupted render")
     continuation.add_argument("--overwrite", action="store_true", help="discard existing frames")

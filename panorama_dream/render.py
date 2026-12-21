@@ -42,8 +42,11 @@ SCENE_DEFAULTS = {
     # frontier fill: how far the soft mask reaches in from a leading edge (px),
     # inpaint strength and steps
     "growth": {"reach_x": 64, "reach_y": 16, "strength": 0.85, "steps": 20},
-    # light whole-surface re-imagining each frame
-    "morph": {"strength": 0.30, "steps": 20},
+    # light re-imagining each frame. settle = false: the whole surface keeps
+    # morphing. settle = true: content stops changing once it has arrived;
+    # only the fill zone, plus a fade of settle_band px beyond it, still
+    # evolves, and everything further in is kept exactly as it was
+    "morph": {"strength": 0.30, "steps": 20, "settle": False, "settle_band": 32},
     # palette: colour reference every frame is locked to, "first" (the opening
     # frame) or a folder of images (e.g. the training tiles). palette_lock 1.0
     # restores the reference's per-channel average and contrast every frame;
@@ -153,6 +156,28 @@ def lock_colours(surface, signature, amount, band_rows, band_even):
     return Image.fromarray(numpy.clip(pixels, 0, 255).round().astype(numpy.uint8))
 
 
+def settling_mask(wide, tall, heading_x, heading_y, reach_x, reach_y, band):
+    """Where a settling surface may still change, as floats in 0..1: fully
+    within the fill reach of the leading edge(s), fading to nothing over
+    `band` px further in. Everything beyond is settled and kept as it was."""
+    def along(length, reach, heading):
+        if heading == 0:
+            return numpy.zeros(length)
+        distance = numpy.arange(length, dtype=numpy.float32)
+        if heading > 0:
+            distance = distance[::-1]
+        return numpy.clip(1 - (distance - reach) / max(band, 1), 0, 1)
+    return numpy.maximum(along(wide, reach_x, heading_x)[None, :],
+                         along(tall, reach_y, heading_y)[:, None])[:, :, None]
+
+
+def blend_by(weights, fresh, kept):
+    """fresh where weights is 1, kept where it is 0, mixed in between."""
+    mixed = (numpy.asarray(fresh, dtype=numpy.float32) * weights
+             + numpy.asarray(kept, dtype=numpy.float32) * (1 - weights))
+    return Image.fromarray(numpy.clip(mixed, 0, 255).round().astype(numpy.uint8))
+
+
 def hidden_edges(camera_cfg):
     """Edges that may still be forming, which the video therefore leaves out.
     Fixed for the whole render so the framing never jumps when direction changes."""
@@ -229,6 +254,8 @@ def execute(opts):
             scene["camera"][key] = getattr(opts, key)
             if scene["camera"]["mode"] != "wander":
                 print(f"note: --{key} only affects the wander camera; add --wander to use it")
+    if opts.settle:
+        scene["morph"]["settle"] = True
     title = os.path.splitext(os.path.basename(opts.scene))[0]
     output = opts.out or scene["run"]["output"] or os.path.join("renders", title)
     surface_dir, frames_dir = os.path.join(output, "canvas"), os.path.join(output, "view")
@@ -252,6 +279,8 @@ def execute(opts):
                                           run_cfg["frames"], run_cfg["seed"])
     edges = hidden_edges(camera_cfg)
     masks = {}  # one soft mask per leading-edge combination, made when first needed
+    settle_zones = {}  # likewise for where a settling surface may still change
+    settling = bool(morph_cfg["settle"])
     wording = dict(prompt=words_cfg["text"], negative_prompt=words_cfg["negative"],
                    guidance_scale=words_cfg["guidance"])
 
@@ -301,10 +330,21 @@ def execute(opts):
         carry_y -= whole_y
 
         surface = slide_surface(surface, -whole_x, -whole_y, chance, loop_cfg["fill_noise"])
-        if loop_cfg["blur"] > 0:  # softening the feedback stops artefact lines reinforcing
-            surface = surface.filter(ImageFilter.GaussianBlur(loop_cfg["blur"]))
         heading = (direction_of(vel_x) if abs(vel_x) >= RESTING else 0,
                    direction_of(vel_y) if abs(vel_y) >= RESTING else 0)
+        # a whole-pixel step always uncovers a sliver, even while easing to a stop
+        heading = (heading[0] or direction_of(whole_x), heading[1] or direction_of(whole_y))
+        if settling and heading == (0, 0):
+            # settled and nothing arriving: the picture stays exactly as it is
+            keep(index, surface, (carry_x, carry_y))
+            per_frame = (time.time() - loop_began) / (index - first + 1)
+            print(f"frame {index + 1}/{frame_count}  v=({vel_x:+.2f},{vel_y:+.2f})  settled  "
+                  f"{per_frame:.1f}s/frame  {per_frame * (frame_count - index - 1) / 60:.1f} min left",
+                  flush=True)
+            continue
+        arrived = surface  # exactly what was already there, slid into place
+        if loop_cfg["blur"] > 0:  # softening the feedback stops artefact lines reinforcing
+            surface = surface.filter(ImageFilter.GaussianBlur(loop_cfg["blur"]))
         if heading != (0, 0):  # standing still uncovers nothing, so no frontier fill
             if heading not in masks:
                 masks[heading] = frontier_mask(wide, tall, *heading,
@@ -320,6 +360,11 @@ def execute(opts):
                           **wording).images[0]
         surface = lock_colours(surface, signature, loop_cfg["palette_lock"],
                                loop_cfg["band_rows"], loop_cfg["band_even"])
+        if settling:  # take only the arriving zone from the new frame
+            if heading not in settle_zones:
+                settle_zones[heading] = settling_mask(wide, tall, *heading, grow_cfg["reach_x"],
+                                                      grow_cfg["reach_y"], morph_cfg["settle_band"])
+            surface = blend_by(settle_zones[heading], surface, arrived)
         # carry_x/carry_y: how far the camera has gone beyond the whole pixels applied
         keep(index, surface, (carry_x, carry_y))
 
