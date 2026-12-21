@@ -18,6 +18,13 @@ def cli():
 
     commands.add_parser("devices", help="list which compute backends work on this machine")
 
+    fetching = commands.add_parser("download", help="download the Stable Diffusion 1.5 weights")
+    fetching.add_argument("--dest", default=WEIGHTS, help=f"folder to put them in (default {WEIGHTS})")
+    fetching.add_argument("--source", default="stable-diffusion-v1-5/stable-diffusion-v1-5",
+                          help="Hugging Face repository to fetch from")
+    fetching.add_argument("--refresh", action="store_true",
+                          help="check with Hugging Face even if the folder looks complete")
+
     tiling = commands.add_parser("tiles", help="crop and resize photos into square training tiles")
     tiling.add_argument("photos")
     tiling.add_argument("dest")
@@ -85,6 +92,9 @@ def cli():
     if opts.command == "devices":
         from . import device
         return device.survey()
+    if opts.command == "download":
+        from . import fetch
+        return fetch.execute(opts)
     if opts.command == "convert-lora":
         from . import lorafile
         return lorafile.convert(opts.src, opts.dest, opts.alpha, opts.rank)

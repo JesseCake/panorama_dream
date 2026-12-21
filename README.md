@@ -23,8 +23,8 @@ photos ──tiles──▶ 512px tiles ──train──▶ style LoRA ──re
 
 1. [How it works](#how-it-works)
 2. [Requirements](#requirements)
-3. [Choosing a backend](#choosing-a-backend)
-4. [Setup](#setup)
+3. [Setup](#setup)
+4. [Choosing a backend](#choosing-a-backend)
 5. [Quick start](#quick-start)
 6. [Commands](#commands)
 7. [Scene files: every setting](#scene-files-every-setting)
@@ -78,8 +78,8 @@ When the render finishes, ffmpeg turns the frames into an H.264 MP4.
 ## Requirements
 
 - **Python 3.11+.** `tomllib` is used for scene files. Tested on 3.14.
-- **PyTorch** built for your backend (see the next section). Tested with
-  torch 2.16.
+- **PyTorch** built for your backend: `setup.sh` installs it (see
+  [Choosing a backend](#choosing-a-backend)). Tested with torch 2.16.
 - **A GPU with about 8–10 GB of memory** for training. Rendering and stills
   need less, about 4–6 GB. On machines where GPU memory is shared with the
   system (the BC-250, Apple silicon, integrated graphics), stop other GPU users,
@@ -89,6 +89,55 @@ When the render finishes, ffmpeg turns the frames into an H.264 MP4.
   encode command is printed for you to run later.
 - **Disk:** about 2 GB for the SD 1.5 weights, plus about 3 MB per rendered
   1080p frame.
+
+---
+
+## Setup
+
+One script does everything: it creates a virtual environment, installs
+PyTorch for your backend and the other requirements, checks the GPU works,
+and downloads Stable Diffusion 1.5 (~2 GB) into `models/sd15`.
+
+```bash
+git clone https://github.com/JesseCake/panorama_dream.git panorama-dream
+cd panorama-dream
+./setup.sh
+```
+
+It detects the backend in this order. NVIDIA (`nvidia-smi`), ROCm
+(`rocminfo`), Intel (`xpu-smi`), Apple silicon, a Vulkan GPU
+(`vulkaninfo`), otherwise the CPU. To choose yourself, e.g. for an AMD card
+that ROCm doesn't support:
+
+```bash
+./setup.sh --backend vulkan
+```
+
+| Option | Meaning |
+|---|---|
+| `--backend NAME` | `auto` (default), `cuda`, `rocm`, `xpu`, `mps`, `vulkan` or `cpu` |
+| `--venv DIR` | virtual environment to create or reuse (default `.venv` in the project) |
+| `--python CMD` | Python 3.11+ to build it with (default `python3`) |
+| `--torch-index URL` | install PyTorch from a different package index, e.g. another CUDA or ROCm version |
+| `--no-models` | skip the SD 1.5 download |
+
+The script is safe to re-run. It reuses the environment, and the download only
+fetches what's missing, so an interrupted download resumes where it stopped.
+The script was tested on the Vulkan backend (AMD BC-250). For Vulkan, set up
+the driver side first using
+[bc250_mesa_pytorch_acceleration](https://github.com/JesseCake/bc250_mesa_pytorch_acceleration).
+
+When it finishes, it prints how to run panorama-dream. This README uses the
+shortcut:
+
+```bash
+alias pd="$PWD/.venv/bin/python -m panorama_dream"
+```
+
+It needs Linux or macOS, Python 3.11+ with `venv` (on Debian/Ubuntu, the
+`python3-venv` package), and the GPU driver for your backend already
+installed. To set things up by hand instead, see
+[Manual setup](#manual-setup).
 
 ---
 
@@ -128,8 +177,9 @@ from the CPU, so a seed gives the same starting noise everywhere. GPUs still
 differ in the last digits of their maths, so renders on different hardware
 match closely but not bit for bit.
 
-Install **one** PyTorch build into the virtual environment (step 1 of
-[Setup](#setup)), using the instructions for your backend below. Version
+`setup.sh` installs the right PyTorch build for you. The sections below explain
+each backend: what it needs, the install commands `setup.sh` runs, and how to
+check it by hand. Version
 numbers in index URLs change over time. If one below no longer exists, take
 the current one from the selector at
 [pytorch.org/get-started](https://pytorch.org/get-started/locally/).
@@ -242,36 +292,19 @@ pip install torch --index-url https://download.pytorch.org/whl/cpu
 This works everywhere, in fp32. Stills and short tests are feasible. Training
 and long renders take many hours.
 
----
+### Manual setup
 
-## Setup
+Everything `setup.sh` does, step by step:
 
 ```bash
-git clone https://github.com/JesseCake/panorama_dream.git panorama-dream && cd panorama-dream
-
-# 1. virtual environment + PyTorch for your backend (see "Choosing a backend")
-python3 -m venv ~/.venvs/panorama-dream
-source ~/.venvs/panorama-dream/bin/activate
+python3 -m venv .venv
+source .venv/bin/activate
 pip install --upgrade pip
-pip install torch ...                 # the line for your backend
-# pip install torchvulkan==0.3.3      # Vulkan backend only; full guide:
-#   https://github.com/JesseCake/bc250_mesa_pytorch_acceleration
-
-# 2. everything else
+pip install torch ...                 # the line for your backend, from above
+# pip install torchvulkan==0.3.3      # Vulkan backend only
 pip install -r requirements.txt
-
-# 3. Stable Diffusion 1.5 weights, fp16, diffusers layout (~2 GB) into models/sd15
-python - <<'EOF'
-from huggingface_hub import snapshot_download
-snapshot_download("stable-diffusion-v1-5/stable-diffusion-v1-5", local_dir="models/sd15",
-    allow_patterns=["model_index.json", "*/config.json", "*/*.txt", "*/*.json",
-                    "*/*fp16.safetensors"],
-    ignore_patterns=["safety_checker/*", "feature_extractor/*"])
-EOF
-
-# 4. check the backend, and set up a shortcut used throughout this README
-alias pd="python -m panorama_dream"
-pd devices
+python -m panorama_dream devices      # check the backend
+python -m panorama_dream download     # SD 1.5 into models/sd15
 ```
 
 ---
@@ -316,6 +349,19 @@ pd devices
 Lists each backend with whether it's usable on this machine, the GPU name or
 torchvulkan version for those that are, and what's missing for those that
 aren't. The last line shows what `--device auto` would choose.
+
+### `download`: Stable Diffusion 1.5 weights
+
+```
+pd download [--dest models/sd15] [--source REPO] [--refresh]
+```
+
+Fetches SD 1.5 (fp16 weights, configs, tokenizer; about 2 GB) from Hugging
+Face into `--dest`, then checks every needed file is present. `setup.sh` runs
+it for you. Run it yourself to resume an interrupted download or to put the
+weights somewhere else. If the folder is already complete, it does nothing,
+unless you pass `--refresh` to check with Hugging Face anyway. It doesn't need
+torch.
 
 ### `tiles`: photos to training tiles
 
@@ -679,6 +725,7 @@ panorama-dream/
     device.py     backend selection (cuda/rocm/xpu/mps/vulkan/cpu), random sources
     models.py     building SD 1.5 pipelines, loading and merging LoRAs
     lorafile.py   reading, writing and converting LoRA files
+    fetch.py      downloading SD 1.5
     tiles.py      photos -> training tiles
     train.py      LoRA training
     sample.py     still test images
@@ -687,9 +734,10 @@ panorama-dream/
   scenes/
     example.toml          every setting written out, steady drift
     example_wander.toml   wandering camera
-  models/sd15/    SD 1.5 weights (not included; see Setup)
+  models/sd15/    SD 1.5 weights (downloaded by setup.sh; not in the repository)
   loras/          your trained LoRAs
   renders/        render output
+  setup.sh        one-step setup: venv, PyTorch for your backend, SD 1.5
   requirements.txt
   LICENSE
 ```
