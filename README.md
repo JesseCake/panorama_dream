@@ -1,0 +1,707 @@
+# panorama-dream
+
+Teach Stable Diffusion 1.5 a visual style from a handful of your own photos,
+then film a camera gliding over an endless surface painted in that style.
+New surface keeps forming at the edge the camera travels toward, and
+everything already on screen slowly morphs, so the picture never repeats.
+
+Everything runs on stock PyTorch, so it isn't tied to one kind of GPU. One
+switch, `--device`, chooses the backend: NVIDIA (CUDA), AMD (ROCm), Intel
+(XPU), Apple silicon (MPS), any GPU with a Vulkan driver (torchvulkan), or
+just the CPU. By default it picks the best one available. It was developed on
+an AMD BC-250 through Vulkan, a GPU that ROCm doesn't support (see
+[bc250_mesa_pytorch_acceleration](https://github.com/JesseCake/bc250_mesa_pytorch_acceleration)).
+
+```
+photos ──tiles──▶ 512px tiles ──train──▶ style LoRA ──render──▶ frames ──▶ MP4
+                                              └──sample──▶ test stills
+```
+
+---
+
+## Contents
+
+1. [How it works](#how-it-works)
+2. [Requirements](#requirements)
+3. [Choosing a backend](#choosing-a-backend)
+4. [Setup](#setup)
+5. [Quick start](#quick-start)
+6. [Commands](#commands)
+7. [Scene files: every setting](#scene-files-every-setting)
+8. [Camera motion](#camera-motion)
+9. [Colour stability](#colour-stability)
+10. [Training notes](#training-notes)
+11. [LoRA files](#lora-files)
+12. [Performance](#performance)
+13. [Troubleshooting](#troubleshooting)
+14. [Project layout](#project-layout)
+15. [Licences](#licences)
+
+---
+
+## How it works
+
+### The style (LoRA)
+
+`train` fits small low-rank adapters (a LoRA) to SD 1.5's denoiser and text
+encoder. It uses your tiles, with one made-up **trigger word** as every
+caption (this README uses `mystyle`). The result is a ~70 MB file that adds
+the style to the base model. You switch it on by loading the LoRA, and the
+trigger word strengthens it further in a prompt.
+
+### The panorama (render)
+
+The working **surface** is a fixed-size window (512×512 by default) onto an
+imaginary endless plane. Each frame:
+
+1. **Camera moves.** The camera's velocity for this frame comes from the
+   motion mode (constant drift, or wandering journeys).
+2. **Slide.** The surface content moves the opposite way by whole pixels.
+   Fractions of a pixel carry over to the next frame.
+3. **Fill the frontier.** The uncovered sliver is seeded with soft noise,
+   then inpainted under a soft gradient mask that reaches a set distance in
+   from the leading edge(s). The new surface blends into the old, with no
+   hard seam.
+4. **Morph.** A light img2img pass re-imagines the whole surface so existing
+   detail keeps evolving. The fill hands its result to this pass in latent
+   form, so each frame makes only one trip through the VAE.
+5. **Colour lock.** Each channel's average and contrast are restored to a
+   reference palette, so colour can't drift through the feedback loop.
+6. **Video frame.** The still-forming edges are left out, the window is
+   offset by the camera's leftover sub-pixel position, and the result is
+   scaled to 1920×1080.
+
+When the render finishes, ffmpeg turns the frames into an H.264 MP4.
+
+---
+
+## Requirements
+
+- **Python 3.11+.** `tomllib` is used for scene files. Tested on 3.14.
+- **PyTorch** built for your backend (see the next section). Tested with
+  torch 2.16.
+- **A GPU with about 8–10 GB of memory** for training. Rendering and stills
+  need less, about 4–6 GB. On machines where GPU memory is shared with the
+  system (the BC-250, Apple silicon, integrated graphics), stop other GPU users,
+  such as a local LLM server, first. The CPU works too, but very slowly.
+- **ffmpeg** with libx264, for the video step (e.g. `sudo apt install ffmpeg`
+  or `brew install ffmpeg`). Without it, frames are still written, and the
+  encode command is printed for you to run later.
+- **Disk:** about 2 GB for the SD 1.5 weights, plus about 3 MB per rendered
+  1080p frame.
+
+---
+
+## Choosing a backend
+
+Every command takes `--device`, given **before** the command name:
+
+```bash
+pd --device rocm render scenes/mine.toml
+```
+
+> **Testing status:** panorama-dream has only been tested on the **Vulkan**
+> backend (AMD BC-250, set up following
+> [bc250_mesa_pytorch_acceleration](https://github.com/JesseCake/bc250_mesa_pytorch_acceleration)) and on the **CPU**.
+> The `cuda`, `rocm`, `xpu` and `mps` backends are written to PyTorch's
+> standard device interfaces and *should* work, but **they have not been
+> tested**. Expect possible rough edges there, and please report what you find.
+
+| `--device` | Hardware | PyTorch build | Precision | Tested |
+|---|---|---|---|---|
+| `auto` (default) | the first of the rows below that works here | | | |
+| `cuda` | NVIDIA | CUDA | fp16 | **no** |
+| `rocm` | AMD GPUs that ROCm supports | ROCm | fp16 | **no** |
+| `xpu` | Intel Arc / Data Center GPUs | XPU | fp16 | **no** |
+| `mps` | Apple silicon Macs | standard macOS | fp16 | **no** |
+| `vulkan` | any GPU with a Vulkan 1.3 driver, e.g. the AMD BC-250 and other cards ROCm doesn't support; set up with [bc250_mesa_pytorch_acceleration](https://github.com/JesseCake/bc250_mesa_pytorch_acceleration) | CPU build + torchvulkan | fp16 | yes (AMD BC-250) |
+| `cpu` | anything | CPU | fp32 (very slow) | yes |
+
+Check which backends work on a machine, and which one `auto` would pick:
+
+```bash
+pd devices
+```
+
+The rest of the code never looks at the backend. Random numbers always come
+from the CPU, so a seed gives the same starting noise everywhere. GPUs still
+differ in the last digits of their maths, so renders on different hardware
+match closely but not bit for bit.
+
+Install **one** PyTorch build into the virtual environment (step 1 of
+[Setup](#setup)), using the instructions for your backend below. Version
+numbers in index URLs change over time. If one below no longer exists, take
+the current one from the selector at
+[pytorch.org/get-started](https://pytorch.org/get-started/locally/).
+
+### NVIDIA (`cuda`)
+
+*Untested with panorama-dream.*
+
+Install the NVIDIA driver first. `nvidia-smi` should list your card.
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cu128   # pick the cuXXX your driver supports
+python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+```
+
+### AMD with ROCm (`rocm`)
+
+*Untested with panorama-dream.*
+
+For Radeon and Instinct cards on ROCm's support list, on Linux. Install ROCm
+first. `rocminfo` should list your GPU.
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/rocm6.4   # match your installed ROCm
+python -c "import torch; print(torch.version.hip, torch.cuda.is_available())"
+```
+
+ROCm builds of PyTorch use the name `cuda` for the GPU internally. That's
+expected, and `--device rocm` handles it. Some consumer cards that aren't on
+the official list work with `HSA_OVERRIDE_GFX_VERSION` set to a nearby
+supported architecture. If ROCm doesn't support your AMD GPU at all, use the
+Vulkan backend below.
+
+### Intel (`xpu`)
+
+*Untested with panorama-dream.*
+
+Install Intel's GPU driver first (on Linux, Intel's client GPU packages).
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/xpu
+python -c "import torch; print(torch.xpu.is_available())"
+```
+
+### Apple silicon (`mps`)
+
+*Untested with panorama-dream.*
+
+Use the standard macOS build:
+
+```bash
+pip install torch
+python -c "import torch; print(torch.backends.mps.is_available())"
+```
+
+If a step fails with an operator "not implemented for MPS", set
+`PYTORCH_ENABLE_MPS_FALLBACK=1` so that operator alone runs on the CPU.
+
+### Vulkan (`vulkan`): AMD BC-250 and other GPUs without ROCm
+
+*Tested on the AMD BC-250.* **Setup guide:
+[https://github.com/JesseCake/bc250_mesa_pytorch_acceleration](https://github.com/JesseCake/bc250_mesa_pytorch_acceleration)**
+
+This uses stock PyTorch's CPU build plus
+[torchvulkan](https://github.com/zainsharief/torchvulkan), which adds a
+`vulkan` device that runs on Mesa's RADV driver. No ROCm, no PyTorch fork, and
+no custom build are needed.
+**[bc250_mesa_pytorch_acceleration](https://github.com/JesseCake/bc250_mesa_pytorch_acceleration)**
+has the full setup guide, a venv script, test scripts and measured results for
+the BC-250. Follow it first. In short:
+
+1. **Driver.** Mesa 25.3 or newer with RADV (26.0.3 tested). torchvulkan
+   needs Vulkan 1.3. `vulkaninfo --summary` should list your GPU, e.g.
+   `AMD BC-250 (RADV GFX1013)`.
+2. **PyTorch and torchvulkan, as a matched pair.** Use the CPU build of
+   torch, which avoids downloading several GB of CUDA libraries:
+
+   ```bash
+   pip install "torch>=2.16,<2.17" --index-url https://download.pytorch.org/whl/cpu
+   pip install torchvulkan==0.3.3      # for torch 2.15 use torchvulkan==0.3.2
+   ```
+
+3. **Driver selection.** The Vulkan loader must use RADV, never llvmpipe
+   (Mesa's CPU renderer, which also advertises Vulkan). panorama-dream sets
+   `VK_DRIVER_FILES` to RADV's manifest automatically if you haven't set it.
+   It looks for `/usr/share/vulkan/icd.d/radeon_icd.json`, or
+   `radeon_icd.x86_64.json` on some distros. On other hardware, or if yours
+   lives elsewhere, set it yourself:
+
+   ```bash
+   ls /usr/share/vulkan/icd.d/
+   export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/<your driver>.json
+   ```
+
+4. **Check.** Run `pd devices`. To prove no operation quietly falls back to
+   the CPU, run anything with `TORCHVULKAN_STRICT=1` set. Any fallback then
+   becomes an error.
+
+BC-250 notes: full GPU clocks need a userspace governor (see the guide). The
+first run of anything is slow while RADV compiles shaders, which are then
+cached on disk. `torch.compile` isn't supported by torchvulkan's default
+backend, and nothing here uses it.
+
+### CPU only (`cpu`)
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+```
+
+This works everywhere, in fp32. Stills and short tests are feasible. Training
+and long renders take many hours.
+
+---
+
+## Setup
+
+```bash
+git clone https://github.com/JesseCake/panorama_dream.git panorama-dream && cd panorama-dream
+
+# 1. virtual environment + PyTorch for your backend (see "Choosing a backend")
+python3 -m venv ~/.venvs/panorama-dream
+source ~/.venvs/panorama-dream/bin/activate
+pip install --upgrade pip
+pip install torch ...                 # the line for your backend
+# pip install torchvulkan==0.3.3      # Vulkan backend only; full guide:
+#   https://github.com/JesseCake/bc250_mesa_pytorch_acceleration
+
+# 2. everything else
+pip install -r requirements.txt
+
+# 3. Stable Diffusion 1.5 weights, fp16, diffusers layout (~2 GB) into models/sd15
+python - <<'EOF'
+from huggingface_hub import snapshot_download
+snapshot_download("stable-diffusion-v1-5/stable-diffusion-v1-5", local_dir="models/sd15",
+    allow_patterns=["model_index.json", "*/config.json", "*/*.txt", "*/*.json",
+                    "*/*fp16.safetensors"],
+    ignore_patterns=["safety_checker/*", "feature_extractor/*"])
+EOF
+
+# 4. check the backend, and set up a shortcut used throughout this README
+alias pd="python -m panorama_dream"
+pd devices
+```
+
+---
+
+## Quick start
+
+```bash
+# 1. photos -> square 512px tiles
+pd tiles photos/mystyle tiles/mystyle
+
+# 2. train a style LoRA (~1 hour on a BC-250),
+#    saving a snapshot every 400 updates
+pd train tiles/mystyle --word mystyle --out loras/mystyle.safetensors --every 400
+
+# 3. check the style with a couple of stills
+pd sample "mystyle, weathered stone surface" --lora loras/mystyle.safetensors
+
+# 4. copy an example scene, edit its prompt, and render 60 frames (2.5 s at 24 fps)
+cp scenes/example.toml scenes/mine.toml
+pd render scenes/mine.toml --frames 60
+
+# ...or let the camera wander around
+pd render scenes/mine.toml --wander
+```
+
+The video ends up at `renders/<scene name>/<scene name>.mp4`.
+
+---
+
+## Commands
+
+Global option, given before the command: `--device
+{auto,cuda,rocm,xpu,mps,vulkan,cpu}` (default `auto`). See
+[Choosing a backend](#choosing-a-backend).
+
+### `devices`: which backends work here
+
+```
+pd devices
+```
+
+Lists each backend with whether it's usable on this machine, the GPU name or
+torchvulkan version for those that are, and what's missing for those that
+aren't. The last line shows what `--device auto` would choose.
+
+### `tiles`: photos to training tiles
+
+```
+pd tiles PHOTOS DEST [--size 512] [--overwrite]
+```
+
+Crops the largest centred square from each photo (respecting EXIF rotation)
+and resizes it to `--size`. Tiles are numbered `0001.png`, `0002.png`, …
+with no gaps, even if a photo can't be read. It warns about photos smaller
+than the tile size, since enlarged tiles come out soft. It refuses to write
+into a folder that already has tiles unless you pass `--overwrite`.
+
+### `train`: train a style LoRA
+
+```
+pd train TILES --word WORD --out FILE.safetensors [options]
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--word` | (required) | trigger word, used as every tile's caption |
+| `--out` | (required) | output LoRA file |
+| `--every N` | 0 | also save a snapshot every N updates (`FILE-00400.safetensors`, …) |
+| `--epochs` | 10 | passes over the data |
+| `--repeats` | 10 | times each tile is seen per pass |
+| `--batch` | 2 | tiles per update |
+| `--steps N` | 0 | fixed number of updates (overrides epochs) |
+| `--rank` / `--alpha` | 32 / 16 | LoRA size and scaling |
+| `--lr` | 1e-4 | denoiser adapter learning rate |
+| `--text-lora` / `--no-text-lora` | on | also adapt the text encoder, so the trigger word itself is learned |
+| `--text-lr` | 5e-5 | text-encoder adapter learning rate |
+| `--max-skips` | 20 | give up after this many unusable updates in a row |
+| `--size` | 512 | training resolution |
+| `--seed` | 42 | random seed |
+| `--base` | `models/sd15` | SD 1.5 weights |
+
+Total updates = tiles × repeats × epochs ÷ batch. For example, 40 tiles with
+the defaults give 2000 updates.
+
+The log reports progress every 20 updates. Each save prints
+`SAVED OK <n>/<total>`. If the weights ever contain NaN or inf, it prints
+`SAVE REFUSED` and stops, rather than writing a broken file.
+
+### `sample`: still test images
+
+```
+pd sample "PROMPT" [--lora FILE] [--lora-scale 1.0] [--count 2] [--seed 1000]
+          [--steps 20] [--guidance 7.0] [--negative "..."] [--dest samples]
+```
+
+Writes `samples/<lora name or base>-<seed>.png`, one per seed. Compare the
+same seeds with and without `--lora`, and with and without the trigger word,
+to judge a LoRA.
+
+### `render`: the panorama
+
+```
+pd render SCENE.toml [--frames N] [--out DIR] [--drift VX VY | --wander]
+          [--speed MIN MAX] [--resume | --overwrite]
+```
+
+| Option | Meaning |
+|---|---|
+| `--frames N` | override `run.frames` from the scene |
+| `--out DIR` | output folder (default: the scene's `run.output`, else `renders/<scene name>`) |
+| `--drift VX VY` | constant camera velocity in px/frame (+x right, +y down) |
+| `--wander` | random journeys (see [Camera motion](#camera-motion)) |
+| `--speed MIN MAX` | wander: range of top speeds in px/frame |
+| `--resume` | continue an interrupted render from its last frame |
+| `--overwrite` | delete existing frames and start again |
+
+Output folder:
+
+```
+renders/<scene>/
+  canvas/00000.png …   the raw working surface, one per frame (used by --resume)
+  view/00000.png …     the 1920×1080 video frames
+  <scene>.mp4          the encoded video
+```
+
+Each frame prints the camera velocity, seconds per frame and time left. A
+frame that comes out blank (NaN or a collapsed feedback loop) prints a
+warning.
+
+### `convert-lora`: update an older LoRA file
+
+```
+pd convert-lora OLD.safetensors NEW.safetensors --alpha 16 [--rank 32]
+```
+
+Rewrites a LoRA from another trainer, or one with mixed key naming, in this
+project's format, with names unified and strength baked in. See
+[LoRA files](#lora-files). The source file is never modified.
+
+---
+
+## Scene files: every setting
+
+A scene is a TOML file holding all render settings. **Every setting is
+optional.** Anything left out uses its default. Unknown sections or settings
+are rejected, so a typo can't go unnoticed. Paths may start with `~`.
+
+Two examples are included. `scenes/example.toml` has every setting written
+out, with a steady drift. `scenes/example_wander.toml` sets only what differs
+for a wandering camera.
+
+The tables below give each setting's default, what it does, and how changing
+it shows up in the video.
+
+### `[model]`: which weights to use
+
+| Setting | Default | Description |
+|---|---|---|
+| `base` | `"models/sd15"` | Folder holding the Stable Diffusion 1.5 weights in diffusers layout (see [Setup](#setup)). |
+| `lora` | `""` | Path to your trained style LoRA. Empty means the plain base model. |
+| `lora_scale` | `1.0` | How strongly the LoRA is applied. 1.0 is the strength it was trained at. Try 0.6–0.8 to soften the style, or up to ~1.2 to push it. Much higher tends to wash images out. |
+
+### `[prompt]`: what to paint
+
+| Setting | Default | Description |
+|---|---|---|
+| `text` | `""` | The prompt. Start with your LoRA's trigger word, then describe the look: subject, materials, lighting, mood. It's used for every frame. |
+| `negative` | `""` | Things to steer away from, e.g. `"blurry, text, watermark, cartoon"`. |
+| `guidance` | `7.0` | How literally SD follows the prompt (classifier-free guidance). 5–6 is looser and more varied; 8–10 is stricter, with more contrast. Very high values look harsh. |
+
+### `[canvas]`: the working surface
+
+| Setting | Default | Description |
+|---|---|---|
+| `width` | `512` | Width of the surface SD paints, in px. Use multiples of 8. SD 1.5 is trained at 512. |
+| `height` | `512` | Height of the surface, in px. A wider surface (e.g. 768×432) suits 16:9 video better, since less is cropped and it's enlarged less. It costs roughly proportionally more time per frame. |
+
+### `[camera]`: how the view moves
+
+| Setting | Default | Description |
+|---|---|---|
+| `mode` | `"drift"` | `"drift"` for constant velocity, or `"wander"` for random journeys with stops. The picture never rotates in either mode. |
+| `drift_x` | `-3.0` | *drift:* horizontal speed in px per frame. Positive moves the camera right (new surface appears on the right); negative moves it left. Fractions are fine. |
+| `drift_y` | `-1.0` | *drift:* vertical speed in px per frame. Positive moves the camera down; negative moves it up. |
+| `speed` | `[1.5, 4.0]` | *wander:* range each journey's top speed is picked from, in px per frame. At 512px and 24 fps, 3 px/frame crosses the frame in about 7 seconds. |
+| `ramp` | `[12, 36]` | *wander:* frames taken to speed up at the start of a journey and to slow down at its end, picked from this range each time. Longer is gentler. |
+| `cruise` | `[24, 96]` | *wander:* frames spent at top speed per journey. |
+| `pause` | `[6, 24]` | *wander:* frames standing still between journeys. The surface keeps morphing while paused. |
+| `direction_change` | `[60, 180]` | *wander:* degrees between one journey's direction and the next, swung left or right at random. 180 means straight back. Small values give gentle curves; large values give zig-zags. |
+
+### `[growth]`: filling in the frontier
+
+When the camera moves, a sliver of new surface is uncovered on the leading
+side and painted in by inpainting under a soft mask.
+
+| Setting | Default | Description |
+|---|---|---|
+| `reach_x` | `64` | How far (px) the soft fill mask reaches in from a left or right leading edge. Larger gives new surface more room to blend in and settle, but more of the edge must be trimmed from the video. |
+| `reach_y` | `16` | Same for a top or bottom leading edge. For wandering cameras, set it equal to `reach_x` (e.g. both 48), since any edge can lead. |
+| `strength` | `0.85` | How freely the frontier is invented. Lower makes new surface follow the noisy seed more closely; 1.0 invents it completely. |
+| `steps` | `20` | Diffusion steps for the fill. More steps add a little detail but take proportionally longer. |
+
+### `[morph]`: keeping the surface alive
+
+Every frame, the whole surface is lightly re-imagined so existing detail
+slowly evolves.
+
+| Setting | Default | Description |
+|---|---|---|
+| `strength` | `0.30` | **The main "feel" control.** The fraction of each frame re-imagined. 0.15–0.25 is calm: detail persists and drifts slowly. 0.3 is gently dreamlike. 0.4 and above is restless: shapes melt and reform quickly. |
+| `steps` | `20` | Diffusion steps for the morph. Only `strength × steps` are actually run per frame (6 at the defaults). |
+
+### `[feedback]`: the loop between frames
+
+| Setting | Default | Description |
+|---|---|---|
+| `blur` | `0.4` | Px of softening applied before each frame is re-imagined. Feedback loops tend to harden small artefacts into lines and stripes, and a touch of blur stops that. 0.4–0.9 is the useful range; above that, the picture loses crispness. 0 turns it off. |
+| `fill_noise` | `25.0` | Spread of the noise that seeds newly uncovered pixels around the surface's average colour. Higher gives the fill more texture to start from; lower gives it a flatter, calmer start. |
+| `palette` | `"first"` | The colour reference every frame is locked to. `"first"` uses the opening frame, so colours stay as they first appeared. A folder of images (e.g. `"tiles/mystyle"`) locks to your training photos' colours instead. See [Colour stability](#colour-stability). |
+| `palette_lock` | `1.0` | How fully the palette is restored each frame. 1.0 holds colour rock-steady, and is recommended. 0.5 lets colour wander a little. 0 turns the lock off, and renders will drift (typically toward pink/magenta). |
+| `band_rows` | `64` | Height in px of the horizontal bands used for local colour evening. |
+| `band_even` | `0.25` | How strongly each band's colour is pulled toward the frame's overall colour each frame. This stops a cast forming in one region, e.g. near a leading edge. 0 turns it off. |
+| `ground` | `[128, 128, 128]` | RGB colour of the plain image the very first frame is dreamt up from. It nudges the opening frame's overall tone and, with `palette = "first"`, the colours of the whole render. |
+
+### `[video]`: the output
+
+| Setting | Default | Description |
+|---|---|---|
+| `width` | `1920` | Video width in px. |
+| `height` | `1080` | Video height in px. The surface is cropped to this aspect ratio, then scaled up. |
+| `fps` | `24` | Frames per second. A render of N frames lasts N ÷ fps seconds. |
+| `margin` | `16` | Extra px left out of the video beyond the fill reach, so no still-forming surface is ever visible. |
+| `crf` | `18` | H.264 quality: lower is better quality and a bigger file. 18 is visually lossless; 23 is ffmpeg's default. |
+
+### `[run]`
+
+| Setting | Default | Description |
+|---|---|---|
+| `frames` | `240` | Number of frames to render (240 = 10 s at 24 fps). `--frames` overrides it. |
+| `output` | `""` | Folder for this scene's frames and video. Empty means `renders/<scene name>` inside the project. Useful for keeping a project's renders elsewhere, e.g. `"~/my-renders/forest"`. `--out` overrides it. |
+| `seed` | `1000` | Fixes every random choice: the opening frame, each frame's diffusion noise and the wander path. Same scene plus same seed gives the same render. Change it for a different take. |
+
+---
+
+## Camera motion
+
+**The picture never rotates.** It always stays the same way up and only
+slides.
+
+### drift
+
+Constant velocity: `mode = "drift"` with `drift_x` / `drift_y`, or
+`--drift VX VY` on the command line. Fractional speeds like `1.5` are fine.
+
+### wander
+
+The camera makes a series of journeys:
+
+1. **Speed up** smoothly in a random direction to a random top speed.
+2. **Cruise** for a while.
+3. **Slow** smoothly to a stop.
+4. **Pause.** The surface keeps morphing in place.
+5. **Set off** in a new direction, swung `direction_change` degrees left or
+   right of the last, and repeat.
+
+Speed-ups and slow-downs follow a cosine curve. Acceleration starts and ends
+at zero, so there are no jolts. Direction only changes while stopped, so the
+path never has sharp corners.
+
+While the camera is at rest, nothing new is uncovered, so the frontier fill
+is skipped and those frames render about 3× faster.
+
+### Smooth sub-pixel motion
+
+The working surface only moves by whole pixels, because resampling it every
+frame would blur the feedback loop. On its own, that would make slow motion
+step in visible jumps, since one surface pixel is about 4–5 pixels at 1080p.
+To avoid this, the video window is offset by the camera's leftover fraction
+of a pixel inside the single resample to 1080p. The motion in the video stays
+continuous right down to a standstill, with no extra blur.
+
+The framing is fixed for the whole render. In drift mode, the edges the
+camera travels toward are left out of the video. In wander mode, all four
+are. So the frame never jumps when direction changes.
+
+---
+
+## Colour stability
+
+Colour is held steady automatically. With the defaults there's nothing to
+set by hand.
+
+**Why it's needed:** every trip through SD's VAE (pixels to latent and back)
+shifts colour slightly toward magenta and darker. In a feedback loop that
+compounds. Measured on a test frame, 120 round trips with no diffusion at all
+turn neutral grey strongly magenta, and fp32 makes no difference. Left
+alone, renders turn pink within a few seconds of video.
+
+**What the renderer does:**
+
+1. **One VAE trip per frame.** The frontier fill passes its result to the
+   morph pass in latent form, halving the drift at its source.
+2. **Colour lock (`palette`, `palette_lock`).** After each frame, every
+   channel's average and contrast are restored to the reference palette.
+   Content isn't touched, only the overall balance, so the drift has nothing
+   to build on. In testing, the overall colour balance stayed identical to
+   the opening frame across a whole render.
+3. **Band evening (`band_even`).** Each horizontal band is evened toward
+   the frame's overall colour, so casts can't form in one region either.
+
+There's no need to fight colour drift in the prompt, e.g. by putting
+`pink, magenta` in the negative prompt.
+
+---
+
+## Training notes
+
+- **Captions:** every tile gets the same caption, the trigger word, so the
+  LoRA learns "this word means this look". Some of the style shows even
+  without the word; that's normal for single-word captions. Pick a made-up
+  word SD doesn't already know.
+- **Data:** 30–40 varied photos of the subject or texture works well. Crop
+  out anything you don't want learned. Photos at least 512px on the short
+  side give sharp tiles.
+- **Precision:** on GPUs the frozen denoiser weights are fp16 to save memory
+  (fp32 on the CPU). The frozen text encoder is always fp32, since fp16 there
+  overflowed in testing, and all trainable adapter weights are fp32.
+- **Safety net:** an update whose loss or gradient isn't finite is discarded
+  rather than applied, so one numerical hiccup can't poison every weight.
+  Every save is checked before it's written.
+- **Snapshots:** with `--every`, earlier snapshots let you pick a less
+  "baked" LoRA if the final one overfits. Try them with `sample`.
+
+---
+
+## LoRA files
+
+Files from `train` are **strength-baked**: the LoRA's scale (alpha ÷ rank,
+0.5 by default) is multiplied into its weights before saving. They then
+apply at their trained strength at `lora_scale = 1.0` in any loader.
+Loaders that can't find alpha in a file assume alpha = rank, which would
+double the effect and wash images out.
+
+Keys use PEFT naming (`lora_A` / `lora_B`) behind `unet.` /
+`text_encoder.` prefixes, the layout diffusers' `load_lora_weights` reads.
+The header records the trigger word, rank, alpha, number of updates and base
+model.
+
+When a LoRA loads, the tool checks that **every layer in the file actually
+landed** in the model, and stops with an error if any didn't. Files that mix
+naming styles otherwise load with some layers silently missing. A file
+without the strength-baked marker gets a warning. Fix it once with
+`convert-lora`.
+
+---
+
+## Performance
+
+Measured on an AMD BC-250 through the Vulkan backend (Mesa 26.0.3 RADV, torch 2.16 + torchvulkan 0.3.3,
+about 10.7 GB usable GPU memory):
+
+| Task | Speed | Peak memory |
+|---|---|---|
+| Training, denoiser + text-encoder LoRA, 512px, batch 2 | 1.9 s/update (≈ 1 hour for 1800–2000 updates) | 7.6 GB |
+| Still image, 512px, 20 steps | ≈ 8 s | — |
+| Render frame, camera moving (fill + morph) | ≈ 9.7 s | — |
+| Render frame, camera at rest (morph only) | ≈ 3.3 s | — |
+| Still image on the CPU backend instead (fp32, the BC-250's own 6-core CPU), 512px | ≈ 8–10 s per diffusion step, ≈ 3 min for 20 steps | — |
+
+The first run of anything is slower while RADV compiles shaders. They're
+cached on disk afterwards. Recent desktop NVIDIA or ROCm GPUs should be many
+times faster. The BC-250 is
+slower but very usable for overnight work. The other backends haven't been
+tested with this project, so no speeds are given for them.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `--device X is not available: ...` | That backend's PyTorch build or driver is missing. The message says what to check. Run `pd devices`, and see [Choosing a backend](#choosing-a-backend). |
+| `auto` picked `cpu` though there's a GPU | The installed PyTorch build doesn't match the GPU (e.g. the CPU build on an NVIDIA machine, or torchvulkan not installed). Reinstall torch for your backend. |
+| `Failed to initialize Vulkan with error code -9` | Wrong Vulkan driver file. Check `ls /usr/share/vulkan/icd.d/` and set `VK_DRIVER_FILES` to your GPU's driver manifest. |
+| Vulkan: `VK_ERROR_DEVICE_LOST`, and the kernel log shows `ring gfx timeout` | A GPU job ran past the driver's watchdog and the GPU was reset. It recovers by itself. It was seen once on a BC-250, at the end of a long render, and the rerun was fine. Continue an interrupted render with `--resume`. If it keeps happening, check GPU temperatures and clocks. |
+| Out of memory, or very slow, from the start | Another process holds GPU memory (e.g. a local LLM server). Stop it first. On shared-memory systems, close other heavy programs. |
+| MPS: operator "not implemented" | Set `PYTORCH_ENABLE_MPS_FALLBACK=1`. |
+| Images washed out, flat grey with streaks | The LoRA is applied at double strength: an older file without strength baked in. Run `convert-lora`, or set `lora_scale = 0.5`. |
+| `only N of M ... LoRA layers loaded` | The file's key names don't match what diffusers expects. Run `convert-lora`. |
+| Renders turn pink or purple | The colour lock is off or weakened. Set `palette_lock = 1.0`. |
+| Lines or stripes harden over time | Raise `feedback.blur` a little (0.6–0.9). |
+| Surface barely changes | Raise `morph.strength`. If it changes too much, lower it. |
+| `SAVE REFUSED` / `GIVING UP` during training | The weights hit NaN or inf. Lower `--lr` / `--text-lr`, and check the tiles aren't corrupt. |
+| Frame warns it looks empty | The feedback loop collapsed. Raise `morph.strength` slightly or change the seed. |
+| `torch.compile` errors | Its default inductor backend doesn't support torchvulkan. Nothing here uses it; with your own code use `backend="aot_eager"` (it runs, but gives no speed-up). |
+
+---
+
+## Project layout
+
+```
+panorama-dream/
+  panorama_dream/
+    __main__.py   command line
+    device.py     backend selection (cuda/rocm/xpu/mps/vulkan/cpu), random sources
+    models.py     building SD 1.5 pipelines, loading and merging LoRAs
+    lorafile.py   reading, writing and converting LoRA files
+    tiles.py      photos -> training tiles
+    train.py      LoRA training
+    sample.py     still test images
+    motion.py     camera motion (drift, wander)
+    render.py     the panorama renderer
+  scenes/
+    example.toml          every setting written out, steady drift
+    example_wander.toml   wandering camera
+  models/sd15/    SD 1.5 weights (not included; see Setup)
+  loras/          your trained LoRAs
+  renders/        render output
+  requirements.txt
+  LICENSE
+```
+
+---
+
+## Licences
+
+- **This project's code:** MIT (see [LICENSE](LICENSE)).
+- **Stable Diffusion 1.5 weights:** CreativeML OpenRAIL-M. Its terms apply
+  if you redistribute the weights, and its use restrictions apply to how the
+  model is used.
+- **Libraries:** PyTorch (BSD-3), diffusers, transformers and peft
+  (Apache-2.0), Pillow (MIT-CMU), NumPy (BSD-3), and for the Vulkan backend
+  torchvulkan (see its repository).

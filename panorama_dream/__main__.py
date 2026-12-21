@@ -1,0 +1,103 @@
+"""panorama-dream command line: python -m panorama_dream <command> ..."""
+
+import argparse
+
+from .device import CHOICES
+
+WEIGHTS = "models/sd15"
+
+
+def cli():
+    parser = argparse.ArgumentParser(
+        prog="panorama-dream",
+        description="LoRA training and endless gliding panoramas with SD 1.5")
+    parser.add_argument("--device", default="auto", choices=CHOICES,
+                        help="compute backend (default auto: the first usable of "
+                             "cuda, rocm, xpu, mps, vulkan, cpu)")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    commands.add_parser("devices", help="list which compute backends work on this machine")
+
+    tiling = commands.add_parser("tiles", help="crop and resize photos into square training tiles")
+    tiling.add_argument("photos")
+    tiling.add_argument("dest")
+    tiling.add_argument("--size", type=int, default=512)
+    tiling.add_argument("--overwrite", action="store_true")
+
+    teaching = commands.add_parser("train", help="train a LoRA on a folder of tiles")
+    teaching.add_argument("tiles")
+    teaching.add_argument("--word", required=True, help="trigger word, used as every tile's caption")
+    teaching.add_argument("--out", required=True, help="output .safetensors")
+    teaching.add_argument("--base", default=WEIGHTS)
+    teaching.add_argument("--size", type=int, default=512)
+    teaching.add_argument("--rank", type=int, default=32)
+    teaching.add_argument("--alpha", type=float, default=16)
+    teaching.add_argument("--lr", type=float, default=1e-4, help="denoiser adapter learning rate")
+    teaching.add_argument("--text-lora", action=argparse.BooleanOptionalAction, default=True,
+                          help="also adapt the text encoder so the trigger word is learned (default on)")
+    teaching.add_argument("--text-lr", type=float, default=5e-5)
+    teaching.add_argument("--repeats", type=int, default=10, help="times each tile is seen per pass")
+    teaching.add_argument("--epochs", type=int, default=10)
+    teaching.add_argument("--batch", type=int, default=2)
+    teaching.add_argument("--steps", type=int, default=0, help="fixed update count (overrides epochs)")
+    teaching.add_argument("--every", type=int, default=0, help="save a snapshot every N updates")
+    teaching.add_argument("--max-skips", type=int, default=20,
+                          help="give up after this many unusable updates in a row")
+    teaching.add_argument("--seed", type=int, default=42)
+
+    stills = commands.add_parser("sample", help="generate still test images")
+    stills.add_argument("prompt")
+    stills.add_argument("--lora")
+    stills.add_argument("--lora-scale", type=float, default=1.0)
+    stills.add_argument("--negative", default="blurry, cartoon, 3d render")
+    stills.add_argument("--base", default=WEIGHTS)
+    stills.add_argument("--count", type=int, default=2)
+    stills.add_argument("--seed", type=int, default=1000)
+    stills.add_argument("--steps", type=int, default=20)
+    stills.add_argument("--guidance", type=float, default=7.0)
+    stills.add_argument("--dest", default="samples")
+
+    converting = commands.add_parser("convert-lora",
+                                     help="rewrite an older LoRA file in this project's layout")
+    converting.add_argument("src")
+    converting.add_argument("dest")
+    converting.add_argument("--alpha", type=float, required=True, help="the alpha it was trained with")
+    converting.add_argument("--rank", type=int, help="read from the weights if omitted")
+
+    rendering = commands.add_parser("render", help="render a gliding panorama from a scene file")
+    rendering.add_argument("scene", help="scene .toml")
+    rendering.add_argument("--frames", type=int, default=0, help="override run.frames")
+    rendering.add_argument("--out", help="output folder (default: run.output, else renders/<scene name>)")
+    movement = rendering.add_mutually_exclusive_group()
+    movement.add_argument("--drift", type=float, nargs=2, metavar=("VX", "VY"),
+                          help="constant camera velocity in px/frame (+x right, +y down)")
+    movement.add_argument("--wander", action="store_true",
+                          help="random journeys: speed up, cruise, slow, stop, set off another way "
+                               "(the picture slides, never rotates)")
+    rendering.add_argument("--speed", type=float, nargs=2, metavar=("MIN", "MAX"),
+                           help="wander: range of top speeds in px/frame")
+    continuation = rendering.add_mutually_exclusive_group()
+    continuation.add_argument("--resume", action="store_true", help="continue an interrupted render")
+    continuation.add_argument("--overwrite", action="store_true", help="discard existing frames")
+
+    opts = parser.parse_args()
+    # loaded on demand so `--help` and `tiles` don't pay for importing torch
+    if opts.command == "devices":
+        from . import device
+        return device.survey()
+    if opts.command == "convert-lora":
+        from . import lorafile
+        return lorafile.convert(opts.src, opts.dest, opts.alpha, opts.rank)
+    if opts.command == "tiles":
+        from . import tiles as chosen
+    elif opts.command == "train":
+        from . import train as chosen
+    elif opts.command == "sample":
+        from . import sample as chosen
+    else:
+        from . import render as chosen
+    chosen.execute(opts)
+
+
+if __name__ == "__main__":
+    cli()

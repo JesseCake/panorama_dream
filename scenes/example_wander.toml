@@ -1,0 +1,29 @@
+# Example scene: the camera wanders, speeding up, cruising, slowing to a stop,
+# then setting off a different way. The picture always stays the same way up;
+# it only ever slides. Every setting is optional; the README describes each.
+
+[model]
+base = "models/sd15"
+lora = "loras/mystyle.safetensors"
+lora_scale = 1.0
+
+[prompt]
+text = "mystyle, weathered stone surface, moss, soft overcast light, detailed"
+negative = "blurry, cartoon, text, watermark, 3d render, oversaturated"
+guidance = 7.0
+
+[camera]
+mode = "wander"
+speed = [1.5, 4.0]            # top speed of each journey, px/frame
+ramp = [12, 36]               # frames to speed up, and to slow down
+cruise = [24, 96]             # frames at top speed
+pause = [6, 24]               # frames standing still between journeys
+direction_change = [60, 180]  # degrees between one journey's direction and the next
+
+[growth]
+reach_x = 48       # any edge can lead when wandering, so equal reach both ways
+reach_y = 48
+
+[run]
+frames = 480       # 20 seconds at 24 fps
+seed = 1000

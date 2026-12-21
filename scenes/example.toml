@@ -1,0 +1,54 @@
+# Example scene: a steady drift over a surface in your trained style.
+# Copy this file, then change the LoRA path, trigger word and description.
+# Every setting is optional (anything left out uses its default); the README
+# describes each one in full.
+
+[model]
+base = "models/sd15"
+lora = "loras/mystyle.safetensors"   # your trained LoRA ("" = base model only)
+lora_scale = 1.0
+
+[prompt]
+# start with your LoRA's trigger word, then describe the look you want
+text = "mystyle, weathered stone surface, moss, soft overcast light, detailed"
+negative = "blurry, cartoon, text, watermark, 3d render, oversaturated"
+guidance = 7.0
+
+[canvas]
+width = 512
+height = 512
+
+[camera]
+mode = "drift"
+drift_x = -3.0     # px per frame: negative = camera moves left
+drift_y = -1.0     # px per frame: negative = camera moves up
+
+[growth]
+reach_x = 64       # px the soft fill reaches in from a left/right leading edge
+reach_y = 16       # px the soft fill reaches in from a top/bottom leading edge
+strength = 0.85
+steps = 20
+
+[morph]
+strength = 0.30    # 0.2 = calm and steady, 0.4+ = restless and dreamy
+steps = 20
+
+[feedback]
+blur = 0.4
+fill_noise = 25.0
+palette = "first"  # keep colours as they are in the opening frame
+palette_lock = 1.0
+band_rows = 64
+band_even = 0.25
+ground = [128, 128, 128]
+
+[video]
+width = 1920
+height = 1080
+fps = 24
+margin = 16
+crf = 18
+
+[run]
+frames = 240       # 10 seconds at 24 fps
+seed = 1000

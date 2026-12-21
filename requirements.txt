@@ -1,0 +1,10 @@
+# Install PyTorch for your backend FIRST (see the README, "Choosing a backend"),
+# then:  pip install -r requirements.txt
+# For the Vulkan backend also:  pip install torchvulkan==0.3.3   (pairs with torch 2.16)
+diffusers
+transformers
+peft
+safetensors
+huggingface_hub
+pillow
+numpy

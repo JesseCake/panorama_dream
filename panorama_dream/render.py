@@ -1,0 +1,329 @@
+"""Render a camera gliding over an endless, ever-growing surface as video frames.
+
+The working surface is a fixed-size window onto an imaginary endless plane.
+Each frame the camera moves, uncovering a sliver on the side it travels
+toward; that frontier is filled in by inpainting under a soft mask, then the
+whole surface is lightly re-imagined with img2img so everything keeps slowly
+morphing. A colour steadier stops casts building up through the feedback.
+
+Settings come from a scene file (TOML); see scenes/example.toml and the README.
+"""
+
+import math
+import os
+import shutil
+import subprocess
+import time
+import tomllib
+
+import numpy
+from PIL import Image, ImageFilter
+
+from . import device as backends
+from . import models
+from . import motion
+
+RESTING = 0.05  # px/frame: slower than this on both axes counts as standing still
+
+SCENE_DEFAULTS = {
+    "model": {"base": "models/sd15", "lora": "", "lora_scale": 1.0},
+    "prompt": {"text": "", "negative": "", "guidance": 7.0},
+    "canvas": {"width": 512, "height": 512},
+    # px/frame, +x = rightward, +y = down; fractional speeds accumulate.
+    # mode "drift": constant drift_x/drift_y. mode "wander": random journeys,
+    # each eased up to a speed in [speed], cruising for [cruise] frames, eased
+    # down over [ramp] frames, resting [pause] frames, then heading off on a
+    # travel direction [direction_change] degrees from the last. The picture
+    # itself never rotates: it stays upright and only slides.
+    "camera": {"mode": "drift", "drift_x": -3.0, "drift_y": -1.0,
+               "speed": [1.5, 4.0], "ramp": [12, 36], "cruise": [24, 96],
+               "pause": [6, 24], "direction_change": [60, 180]},
+    # frontier fill: how far the soft mask reaches in from a leading edge (px),
+    # inpaint strength and steps
+    "growth": {"reach_x": 64, "reach_y": 16, "strength": 0.85, "steps": 20},
+    # light whole-surface re-imagining each frame
+    "morph": {"strength": 0.30, "steps": 20},
+    # palette: colour reference every frame is locked to, "first" (the opening
+    # frame) or a folder of images (e.g. the training tiles). palette_lock 1.0
+    # restores the reference's per-channel average and contrast every frame;
+    # lower lets some colour wander. band_even pulls each horizontal band of
+    # band_rows rows toward the frame's overall colour, stopping local casts.
+    # ground: plain colour the very first frame is dreamt up from.
+    "feedback": {"blur": 0.4, "fill_noise": 25.0, "palette": "first", "palette_lock": 1.0,
+                 "band_rows": 64, "band_even": 0.25, "ground": [128, 128, 128]},
+    "video": {"width": 1920, "height": 1080, "fps": 24, "margin": 16, "crf": 18},
+    "run": {"frames": 240, "seed": 1000, "output": ""},
+}
+
+
+def read_scene(scene_file):
+    with open(scene_file, "rb") as handle:
+        given = tomllib.load(handle)
+    merged = {section: dict(values) for section, values in SCENE_DEFAULTS.items()}
+    for section, values in given.items():
+        if section not in merged:
+            raise SystemExit(f"{scene_file}: unknown section [{section}]")
+        for key, value in values.items():
+            if key not in merged[section]:
+                raise SystemExit(f"{scene_file}: unknown setting {section}.{key}")
+            merged[section][key] = value
+    for section, key in (("model", "base"), ("model", "lora"), ("feedback", "palette"), ("run", "output")):
+        value = merged[section][key]
+        if isinstance(value, str) and value.startswith("~"):
+            merged[section][key] = os.path.expanduser(value)
+    return merged
+
+
+def direction_of(value):
+    return (value > 0) - (value < 0)
+
+
+# ------------------------------------------------------------- picture helpers
+
+def slide_surface(surface, move_x, move_y, chance, noise_spread):
+    """Move the surface content by whole pixels. The uncovered sliver is
+    filled with soft noise around the surface's average colour, giving the
+    inpainter neutral ground to build on."""
+    pixels = numpy.asarray(surface)
+    tall, wide, _channels = pixels.shape
+    average = pixels.reshape(-1, 3).mean(axis=0)
+    speckle = numpy.clip(chance.normal(average, noise_spread, pixels.shape), 0, 255).astype(numpy.uint8)
+    result = numpy.array(Image.fromarray(speckle).filter(ImageFilter.GaussianBlur(4)))
+    rows_from, rows_to = ((slice(0, tall - move_y), slice(move_y, tall)) if move_y >= 0
+                          else (slice(-move_y, tall), slice(0, tall + move_y)))
+    cols_from, cols_to = ((slice(0, wide - move_x), slice(move_x, wide)) if move_x >= 0
+                          else (slice(-move_x, wide), slice(0, wide + move_x)))
+    result[rows_to, cols_to] = pixels[rows_from, cols_from]
+    return Image.fromarray(result)
+
+
+def fade_profile(length, reach, heading):
+    """1.0 at the leading edge, easing (quadratically) to 0 over `reach` px."""
+    if heading == 0 or reach <= 0:
+        return numpy.zeros(length)
+    distance = numpy.arange(length) if heading < 0 else numpy.arange(length)[::-1]
+    return numpy.clip(1 - distance / reach, 0, 1) ** 2
+
+
+def frontier_mask(wide, tall, heading_x, heading_y, reach_x, reach_y):
+    weights = numpy.maximum(fade_profile(wide, reach_x, heading_x)[None, :],
+                         fade_profile(tall, reach_y, heading_y)[:, None])
+    return Image.fromarray((weights * 255).astype(numpy.uint8), "L")
+
+
+def colour_signature(pictures):
+    """Per-channel average and spread of one or more pictures."""
+    stacked = numpy.concatenate([numpy.asarray(pic.convert("RGB"), dtype=numpy.float32).reshape(-1, 3)
+                                 for pic in pictures])
+    return stacked.mean(axis=0), stacked.std(axis=0)
+
+
+def palette_from(setting, opening_frame):
+    if setting == "first":
+        return colour_signature([opening_frame])
+    names = sorted(name for name in os.listdir(setting)
+                   if os.path.splitext(name)[1].lower() in {".png", ".jpg", ".jpeg", ".webp"})
+    if not names:
+        raise SystemExit(f"feedback.palette: no images in {setting}")
+    return colour_signature([Image.open(os.path.join(setting, name)) for name in names])
+
+
+def lock_colours(surface, signature, amount, band_rows, band_even):
+    """Hold the surface to a reference colour signature.
+
+    Every pass through SD's VAE shifts colour slightly (toward magenta, and
+    darker), and through a feedback loop that compounds: 120 round trips alone
+    turn a grey frame strongly magenta. Restoring each channel's average and
+    spread to the reference every frame leaves the content alone but gives the
+    drift nothing to build on. Each horizontal band is then evened toward the
+    frame's overall colour so no local cast can form either.
+    """
+    pixels = numpy.asarray(surface).astype(numpy.float32)
+    goal_mean, goal_spread = signature
+    flat = pixels.reshape(-1, 3)
+    now_mean, now_spread = flat.mean(axis=0), flat.std(axis=0) + 1e-6
+    matched = (pixels - now_mean) / now_spread * goal_spread + goal_mean
+    pixels += (matched - pixels) * amount
+    if band_even > 0:
+        overall = pixels.reshape(-1, 3).mean(axis=0)
+        for first_row in range(0, pixels.shape[0], band_rows):
+            chunk = pixels[first_row:first_row + band_rows]
+            chunk += (overall - chunk.reshape(-1, 3).mean(axis=0)) * band_even
+    return Image.fromarray(numpy.clip(pixels, 0, 255).round().astype(numpy.uint8))
+
+
+def hidden_edges(camera_cfg):
+    """Edges that may still be forming, which the video therefore leaves out.
+    Fixed for the whole render so the framing never jumps when direction changes."""
+    if camera_cfg["mode"] == "wander":
+        return {"left", "right", "top", "bottom"}
+    edges = set()
+    if camera_cfg["drift_x"]:
+        edges.add("right" if camera_cfg["drift_x"] > 0 else "left")
+    if camera_cfg["drift_y"]:
+        edges.add("bottom" if camera_cfg["drift_y"] > 0 else "top")
+    return edges
+
+
+def frame_for_video(surface, edges, scene, nudge=(0.0, 0.0)):
+    """Leave out the still-forming edges, cover-fit to the video size, and
+    offset the window by `nudge`: the sub-pixel part of the camera position.
+
+    The working surface only ever moves by whole pixels (resampling it every
+    frame would blur the feedback loop), so slow motion alone would step in
+    visible 1px jumps. Offsetting the window by the leftover fraction makes
+    the motion in the video continuous all the way down to a standstill, and since
+    it happens in the one resample to video size it adds no blur.
+    """
+    grow_cfg, video_cfg = scene["growth"], scene["video"]
+    wide, tall = surface.size
+    skip_x = grow_cfg["reach_x"] + video_cfg["margin"]
+    skip_y = grow_cfg["reach_y"] + video_cfg["margin"]
+    # always at least 1px inside, so a sub-pixel nudge never reads past an edge
+    x_from = skip_x if "left" in edges else 1
+    y_from = skip_y if "top" in edges else 1
+    x_to = wide - skip_x if "right" in edges else wide - 1
+    y_to = tall - skip_y if "bottom" in edges else tall - 1
+    out_w, out_h = video_cfg["width"], video_cfg["height"]
+    span_w, span_h = x_to - x_from, y_to - y_from
+    if span_w / span_h > out_w / out_h:  # wider than the video: trim both sides equally
+        x_from += (span_w - span_h * out_w / out_h) / 2
+        x_to = x_from + span_h * out_w / out_h
+    else:  # taller: trim above and below
+        y_from += (span_h - span_w * out_h / out_w) / 2
+        y_to = y_from + span_w * out_h / out_w
+    nx, ny = nudge
+    return surface.resize((out_w, out_h), Image.LANCZOS,
+                          box=(x_from + nx, y_from + ny, x_to + nx, y_to + ny))
+
+
+def seems_empty(surface):
+    return float(numpy.asarray(surface).std()) < 2.0
+
+
+def make_movie(frames_dir, fps, crf, movie):
+    tool = shutil.which("ffmpeg")
+    command = [tool or "ffmpeg", "-y", "-loglevel", "error", "-framerate", str(fps),
+               "-i", os.path.join(frames_dir, "%05d.png"),
+               "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf), movie]
+    if not tool:
+        print("ffmpeg not installed; encode later with:\n  " + " ".join(command))
+        return
+    subprocess.run(command, check=True)
+    print(f"video: {movie}")
+
+
+# ------------------------------------------------------------------ main loop
+
+def execute(opts):
+    scene = read_scene(opts.scene)
+    if opts.frames:
+        scene["run"]["frames"] = opts.frames
+    if opts.drift:
+        scene["camera"].update(mode="drift", drift_x=opts.drift[0], drift_y=opts.drift[1])
+    if opts.wander:
+        scene["camera"]["mode"] = "wander"
+    if opts.speed:
+        scene["camera"]["speed"] = opts.speed
+    title = os.path.splitext(os.path.basename(opts.scene))[0]
+    output = opts.out or scene["run"]["output"] or os.path.join("renders", title)
+    surface_dir, frames_dir = os.path.join(output, "canvas"), os.path.join(output, "view")
+    os.makedirs(surface_dir, exist_ok=True)
+    os.makedirs(frames_dir, exist_ok=True)
+
+    finished = sorted(name for name in os.listdir(surface_dir) if name.endswith(".png"))
+    if finished and not (opts.resume or opts.overwrite):
+        raise SystemExit(f"{output} already has {len(finished)} frames: pass --resume to "
+                         f"continue or --overwrite to start again")
+    if opts.overwrite:
+        for folder in (surface_dir, frames_dir):
+            for name in os.listdir(folder):
+                os.remove(os.path.join(folder, name))
+        finished = []
+
+    model_cfg, words_cfg, size_cfg = scene["model"], scene["prompt"], scene["canvas"]
+    camera_cfg, grow_cfg, morph_cfg = scene["camera"], scene["growth"], scene["morph"]
+    loop_cfg, run_cfg = scene["feedback"], scene["run"]
+    wide, tall, frame_count, base_seed = (size_cfg["width"], size_cfg["height"],
+                                          run_cfg["frames"], run_cfg["seed"])
+    edges = hidden_edges(camera_cfg)
+    masks = {}  # one soft mask per leading-edge combination, made when first needed
+    wording = dict(prompt=words_cfg["text"], negative_prompt=words_cfg["negative"],
+                   guidance_scale=words_cfg["guidance"])
+
+    chosen = backends.activate(opts.device)
+    began = time.time()
+    extender, morpher = models.painters(model_cfg["base"], chosen,
+                                        model_cfg["lora"] or None, model_cfg["lora_scale"])
+    print(f"model ready in {time.time() - began:.1f}s")
+
+    def keep(index, surface, nudge=(0.0, 0.0)):
+        surface.save(os.path.join(surface_dir, f"{index:05d}.png"))
+        frame_for_video(surface, edges, scene, nudge).save(os.path.join(frames_dir, f"{index:05d}.png"))
+
+    if finished:
+        first = int(finished[-1][:5]) + 1
+        surface = Image.open(os.path.join(surface_dir, finished[-1])).convert("RGB")
+        print(f"resuming at frame {first}")
+    else:
+        first = 1
+        plain = Image.new("RGB", (wide, tall), tuple(int(c) for c in loop_cfg["ground"]))
+        surface = morpher(image=plain, strength=1.0, num_inference_steps=morph_cfg["steps"],
+                          generator=backends.noise_source(base_seed), **wording).images[0]
+        keep(0, surface)
+
+    opening = Image.open(os.path.join(surface_dir, "00000.png")).convert("RGB")
+    signature = palette_from(loop_cfg["palette"], opening)
+    print("palette: " + ("opening frame" if loop_cfg["palette"] == "first" else loop_cfg["palette"])
+          + f", average RGB {numpy.round(signature[0]).astype(int).tolist()}")
+    camera = motion.from_scene(camera_cfg, base_seed)
+    for _unused in range(1, first):  # on resume, replay the path up to where it stopped
+        next(camera)
+    if camera_cfg["mode"] == "drift":
+        print(f"camera: drift ({camera_cfg['drift_x']}, {camera_cfg['drift_y']}) px/frame")
+    else:
+        print(f"camera: wander, speed {camera_cfg['speed']} px/frame, "
+              f"direction changes {camera_cfg['direction_change']} deg")
+    chance = numpy.random.default_rng(base_seed + first)
+    carry_x = carry_y = 0.0
+    loop_began = time.time()
+    for index in range(first, frame_count):
+        vel_x, vel_y = next(camera)
+        carry_x += vel_x
+        carry_y += vel_y
+        whole_x, whole_y = int(carry_x), int(carry_y)  # whole px now; the rest carries over
+        carry_x -= whole_x
+        carry_y -= whole_y
+
+        surface = slide_surface(surface, -whole_x, -whole_y, chance, loop_cfg["fill_noise"])
+        if loop_cfg["blur"] > 0:  # softening the feedback stops artefact lines reinforcing
+            surface = surface.filter(ImageFilter.GaussianBlur(loop_cfg["blur"]))
+        heading = (direction_of(vel_x) if abs(vel_x) >= RESTING else 0,
+                   direction_of(vel_y) if abs(vel_y) >= RESTING else 0)
+        if heading != (0, 0):  # standing still uncovers nothing, so no frontier fill
+            if heading not in masks:
+                masks[heading] = frontier_mask(wide, tall, *heading,
+                                               grow_cfg["reach_x"], grow_cfg["reach_y"])
+            # handed on still in latent form: one VAE round trip per frame, not two
+            surface = extender(image=surface, mask_image=masks[heading], width=wide, height=tall,
+                               strength=grow_cfg["strength"], num_inference_steps=grow_cfg["steps"],
+                               generator=backends.noise_source(base_seed + 2 * index),
+                               output_type="latent", **wording).images
+        surface = morpher(image=surface, strength=morph_cfg["strength"],
+                          num_inference_steps=morph_cfg["steps"],
+                          generator=backends.noise_source(base_seed + 2 * index + 1),
+                          **wording).images[0]
+        surface = lock_colours(surface, signature, loop_cfg["palette_lock"],
+                               loop_cfg["band_rows"], loop_cfg["band_even"])
+        # carry_x/carry_y: how far the camera has gone beyond the whole pixels applied
+        keep(index, surface, (carry_x, carry_y))
+
+        if seems_empty(surface):
+            print(f"warning: frame {index} looks empty (NaN or collapsed feedback)")
+        per_frame = (time.time() - loop_began) / (index - first + 1)
+        print(f"frame {index + 1}/{frame_count}  v=({vel_x:+.2f},{vel_y:+.2f})  "
+              f"{per_frame:.1f}s/frame  {per_frame * (frame_count - index - 1) / 60:.1f} min left",
+              flush=True)
+
+    make_movie(frames_dir, scene["video"]["fps"], scene["video"]["crf"],
+               os.path.join(output, f"{title}.mp4"))
