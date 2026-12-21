@@ -34,9 +34,10 @@ photos ──tiles──▶ 512px tiles ──train──▶ style LoRA ──re
 11. [Training notes](#training-notes)
 12. [LoRA files](#lora-files)
 13. [Performance](#performance)
-14. [Troubleshooting](#troubleshooting)
-15. [Project layout](#project-layout)
-16. [Licences](#licences)
+14. [Planned improvements](#planned-improvements)
+15. [Troubleshooting](#troubleshooting)
+16. [Project layout](#project-layout)
+17. [Licences](#licences)
 
 ---
 
@@ -753,6 +754,27 @@ cached on disk afterwards. Recent desktop NVIDIA or ROCm GPUs should be many
 times faster. The BC-250 is
 slower but very usable for overnight work. The other backends haven't been
 tested with this project, so no speeds are given for them.
+
+---
+
+## Planned improvements
+
+### Between morphing and settled
+
+The two render modes are opposites. Morphing mode is plainly a dream:
+everything on screen keeps melting and reforming. Settled mode moves like a
+real camera over real objects that happen to be impossible, which can feel
+uncanny. Three ways to blend them are planned:
+
+1. **Gentle breathing.** Settled block painting, plus a very light morph of
+   the visible view (strength around 0.08–0.12 instead of 0.30). Things stay
+   recognisably themselves but shimmer and shift subtly. Every frame needs
+   diffusion again, so frames take roughly 4–5 s instead of 0.7 s on a BC-250.
+2. **Slow drift into dream.** Content arrives settled and crisp, then begins
+   to morph the longer it stays on screen. The strength grows with each
+   pixel's time in view, so the trailing side melts as it leaves.
+3. **Occasional ripples.** Fully settled, but every few seconds a soft morph
+   sweeps across the view and then settles again.
 
 ---
 
