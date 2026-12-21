@@ -121,7 +121,8 @@ that ROCm doesn't support:
 | `--torch-index URL` | install PyTorch from a different package index, e.g. another CUDA or ROCm version |
 | `--no-models` | skip the SD 1.5 download |
 
-The script is safe to re-run. It reuses the environment, and the download only
+Before downloading, it shows the SD 1.5 licence notice (CreativeML OpenRAIL-M;
+see [Licences](#licences)). The script is safe to re-run. It reuses the environment, and the download only
 fetches what's missing, so an interrupted download resumes where it stopped.
 The script was tested on the Vulkan backend (AMD BC-250). For Vulkan, set up
 the driver side first using
@@ -763,9 +764,15 @@ panorama-dream/
 ## Licences
 
 - **This project's code:** MIT (see [LICENSE](LICENSE)).
-- **Stable Diffusion 1.5 weights:** CreativeML OpenRAIL-M. Its terms apply
-  if you redistribute the weights, and its use restrictions apply to how the
-  model is used.
+- **Stable Diffusion 1.5 weights:** not part of this repository. `setup.sh`
+  and `download` fetch them from Hugging Face under the
+  [CreativeML OpenRAIL-M](https://huggingface.co/spaces/CompVis/stable-diffusion-license)
+  licence. Downloading them means accepting it. Commercial use is allowed, but
+  its use restrictions (Attachment A: no unlawful use, no harming minors, no
+  harassment or defamation, no harmful disinformation, and more) apply to how
+  the model and anything derived from it are used. If you share a LoRA
+  trained with panorama-dream, it is most likely a derivative: include the
+  licence and its use restrictions with it.
 - **Libraries:** PyTorch (BSD-3), diffusers, transformers and peft
   (Apache-2.0), Pillow (MIT-CMU), NumPy (BSD-3), and for the Vulkan backend
   torchvulkan (see its repository).

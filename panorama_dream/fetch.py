@@ -6,6 +6,7 @@ works before or without a GPU setup. Re-running only fetches what's missing.
 import os
 
 SOURCE = "stable-diffusion-v1-5/stable-diffusion-v1-5"
+LICENCE_TEXT = "https://huggingface.co/spaces/CompVis/stable-diffusion-license"
 
 # only what the pipelines here load: fp16 weights, configs and the tokenizer;
 # the safety checker and full-precision copies (several GB more) are skipped
@@ -39,6 +40,14 @@ def execute(opts):
         from huggingface_hub import snapshot_download
     except ImportError:
         raise SystemExit("huggingface_hub is not installed: pip install -r requirements.txt")
+    if opts.source == SOURCE:
+        print("Stable Diffusion 1.5 is licensed under CreativeML OpenRAIL-M. Downloading it means")
+        print("accepting that licence, including its use restrictions, which also apply to")
+        print("anything you make with it or derive from it (such as a trained LoRA). Read it at:")
+        print(f"  {LICENCE_TEXT}")
+        print()
+    else:
+        print(f"note: check the licence of {opts.source} on Hugging Face before using it")
     print(f"fetching {opts.source} into {folder} (about 2 GB the first time)")
     snapshot_download(opts.source, local_dir=folder,
                       allow_patterns=WANTED, ignore_patterns=UNWANTED)
