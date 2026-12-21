@@ -83,6 +83,12 @@ def cli():
                                "(the picture slides, never rotates)")
     rendering.add_argument("--speed", type=float, nargs=2, metavar=("MIN", "MAX"),
                            help="wander: range of top speeds in px/frame")
+    rendering.add_argument("--cruise", type=float, nargs=2, metavar=("MIN", "MAX"),
+                           help="wander: seconds at top speed in each direction")
+    rendering.add_argument("--ramp", type=float, nargs=2, metavar=("MIN", "MAX"),
+                           help="wander: seconds to speed up, and to slow down")
+    rendering.add_argument("--pause", type=float, nargs=2, metavar=("MIN", "MAX"),
+                           help="wander: seconds stopped between journeys")
     continuation = rendering.add_mutually_exclusive_group()
     continuation.add_argument("--resume", action="store_true", help="continue an interrupted render")
     continuation.add_argument("--overwrite", action="store_true", help="discard existing frames")

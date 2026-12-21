@@ -14,10 +14,11 @@ guidance = 7.0
 
 [camera]
 mode = "wander"
+# timings are [min, max] seconds, picked at random for each journey
 speed = [1.5, 4.0]            # top speed of each journey, px/frame
-ramp = [12, 36]               # frames to speed up, and to slow down
-cruise = [24, 96]             # frames at top speed
-pause = [6, 24]               # frames standing still between journeys
+ramp = [1.0, 2.0]             # seconds to speed up, and to slow down
+cruise = [4.0, 10.0]          # seconds at top speed in each direction
+pause = [0.5, 1.5]            # seconds standing still between journeys
 direction_change = [60, 180]  # degrees between one journey's direction and the next
 
 [growth]

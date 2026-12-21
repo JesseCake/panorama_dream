@@ -29,15 +29,16 @@ SCENE_DEFAULTS = {
     "model": {"base": "models/sd15", "lora": "", "lora_scale": 1.0},
     "prompt": {"text": "", "negative": "", "guidance": 7.0},
     "canvas": {"width": 512, "height": 512},
-    # px/frame, +x = rightward, +y = down; fractional speeds accumulate.
+    # speeds in px/frame, +x = rightward, +y = down; fractional speeds accumulate.
     # mode "drift": constant drift_x/drift_y. mode "wander": random journeys,
-    # each eased up to a speed in [speed], cruising for [cruise] frames, eased
-    # down over [ramp] frames, resting [pause] frames, then heading off on a
-    # travel direction [direction_change] degrees from the last. The picture
-    # itself never rotates: it stays upright and only slides.
+    # each eased up over [ramp] seconds to a speed in [speed], cruising for
+    # [cruise] seconds, eased down over [ramp] seconds, resting [pause]
+    # seconds, then heading off on a travel direction [direction_change]
+    # degrees from the last. Timings are seconds, so they hold at any fps.
+    # The picture itself never rotates: it stays upright and only slides.
     "camera": {"mode": "drift", "drift_x": -3.0, "drift_y": -1.0,
-               "speed": [1.5, 4.0], "ramp": [12, 36], "cruise": [24, 96],
-               "pause": [6, 24], "direction_change": [60, 180]},
+               "speed": [1.5, 4.0], "ramp": [1.0, 2.0], "cruise": [4.0, 10.0],
+               "pause": [0.5, 1.5], "direction_change": [60, 180]},
     # frontier fill: how far the soft mask reaches in from a leading edge (px),
     # inpaint strength and steps
     "growth": {"reach_x": 64, "reach_y": 16, "strength": 0.85, "steps": 20},
@@ -223,8 +224,11 @@ def execute(opts):
         scene["camera"].update(mode="drift", drift_x=opts.drift[0], drift_y=opts.drift[1])
     if opts.wander:
         scene["camera"]["mode"] = "wander"
-    if opts.speed:
-        scene["camera"]["speed"] = opts.speed
+    for key in ("speed", "ramp", "cruise", "pause"):
+        if getattr(opts, key):
+            scene["camera"][key] = getattr(opts, key)
+            if scene["camera"]["mode"] != "wander":
+                print(f"note: --{key} only affects the wander camera; add --wander to use it")
     title = os.path.splitext(os.path.basename(opts.scene))[0]
     output = opts.out or scene["run"]["output"] or os.path.join("renders", title)
     surface_dir, frames_dir = os.path.join(output, "canvas"), os.path.join(output, "view")
@@ -276,14 +280,15 @@ def execute(opts):
     signature = palette_from(loop_cfg["palette"], opening)
     print("palette: " + ("opening frame" if loop_cfg["palette"] == "first" else loop_cfg["palette"])
           + f", average RGB {numpy.round(signature[0]).astype(int).tolist()}")
-    camera = motion.from_scene(camera_cfg, base_seed)
+    camera = motion.from_scene(camera_cfg, base_seed, scene["video"]["fps"])
     for _unused in range(1, first):  # on resume, replay the path up to where it stopped
         next(camera)
     if camera_cfg["mode"] == "drift":
         print(f"camera: drift ({camera_cfg['drift_x']}, {camera_cfg['drift_y']}) px/frame")
     else:
         print(f"camera: wander, speed {camera_cfg['speed']} px/frame, "
-              f"direction changes {camera_cfg['direction_change']} deg")
+              f"cruise {camera_cfg['cruise']} s, ramp {camera_cfg['ramp']} s, "
+              f"pause {camera_cfg['pause']} s, direction changes {camera_cfg['direction_change']} deg")
     chance = numpy.random.default_rng(base_seed + first)
     carry_x = carry_y = 0.0
     loop_began = time.time()

@@ -421,7 +421,8 @@ to judge a LoRA.
 
 ```
 pd render SCENE.toml [--frames N] [--out DIR] [--drift VX VY | --wander]
-          [--speed MIN MAX] [--resume | --overwrite]
+          [--speed MIN MAX] [--cruise MIN MAX] [--ramp MIN MAX] [--pause MIN MAX]
+          [--resume | --overwrite]
 ```
 
 | Option | Meaning |
@@ -431,6 +432,9 @@ pd render SCENE.toml [--frames N] [--out DIR] [--drift VX VY | --wander]
 | `--drift VX VY` | constant camera velocity in px/frame (+x right, +y down) |
 | `--wander` | random journeys (see [Camera motion](#camera-motion)) |
 | `--speed MIN MAX` | wander: range of top speeds in px/frame |
+| `--cruise MIN MAX` | wander: seconds at top speed in each direction |
+| `--ramp MIN MAX` | wander: seconds to speed up, and to slow down |
+| `--pause MIN MAX` | wander: seconds stopped between journeys |
 | `--resume` | continue an interrupted render from its last frame |
 | `--overwrite` | delete existing frames and start again |
 
@@ -503,9 +507,9 @@ it shows up in the video.
 | `drift_x` | `-3.0` | *drift:* horizontal speed in px per frame. Positive moves the camera right (new surface appears on the right); negative moves it left. Fractions are fine. |
 | `drift_y` | `-1.0` | *drift:* vertical speed in px per frame. Positive moves the camera down; negative moves it up. |
 | `speed` | `[1.5, 4.0]` | *wander:* range each journey's top speed is picked from, in px per frame. At 512px and 24 fps, 3 px/frame crosses the frame in about 7 seconds. |
-| `ramp` | `[12, 36]` | *wander:* frames taken to speed up at the start of a journey and to slow down at its end, picked from this range each time. Longer is gentler. |
-| `cruise` | `[24, 96]` | *wander:* frames spent at top speed per journey. |
-| `pause` | `[6, 24]` | *wander:* frames standing still between journeys. The surface keeps morphing while paused. |
+| `ramp` | `[1.0, 2.0]` | *wander:* seconds taken to speed up at the start of a journey and to slow down at its end, picked from this range each time. Longer is gentler. |
+| `cruise` | `[4.0, 10.0]` | *wander:* seconds at top speed in each direction. With the default `ramp`, a whole journey lasts about 6–14 s. Raise it for long sweeps; lower it for restless, darting motion. |
+| `pause` | `[0.5, 1.5]` | *wander:* seconds standing still between journeys. The surface keeps morphing while paused. |
 | `direction_change` | `[60, 180]` | *wander:* degrees between one journey's direction and the next, swung left or right at random. 180 means straight back. Small values give gentle curves; large values give zig-zags. |
 
 ### `[growth]`: filling in the frontier
@@ -586,6 +590,14 @@ The camera makes a series of journeys:
 Speed-ups and slow-downs follow a cosine curve. Acceleration starts and ends
 at zero, so there are no jolts. Direction only changes while stopped, so the
 path never has sharp corners.
+
+The timings (`ramp`, `cruise`, `pause`) are in **seconds**. They're turned
+into frames at the video's `fps`, so a journey lasts just as long at 24 fps as
+at 60 fps. Try different timings without editing the scene:
+
+```bash
+pd render scenes/mine.toml --wander --cruise 6 15 --pause 1 3
+```
 
 While the camera is at rest, nothing new is uncovered, so the frontier fill
 is skipped and those frames render about 3× faster.
