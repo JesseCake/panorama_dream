@@ -29,13 +29,14 @@ photos ──tiles──▶ 512px tiles ──train──▶ style LoRA ──re
 6. [Commands](#commands)
 7. [Scene files: every setting](#scene-files-every-setting)
 8. [Camera motion](#camera-motion)
-9. [Colour stability](#colour-stability)
-10. [Training notes](#training-notes)
-11. [LoRA files](#lora-files)
-12. [Performance](#performance)
-13. [Troubleshooting](#troubleshooting)
-14. [Project layout](#project-layout)
-15. [Licences](#licences)
+9. [Settled mode](#settled-mode)
+10. [Colour stability](#colour-stability)
+11. [Training notes](#training-notes)
+12. [LoRA files](#lora-files)
+13. [Performance](#performance)
+14. [Troubleshooting](#troubleshooting)
+15. [Project layout](#project-layout)
+16. [Licences](#licences)
 
 ---
 
@@ -438,7 +439,7 @@ pd render SCENE.toml [--frames N] [--out DIR] [--drift VX VY | --wander]
 | `--pause MIN MAX` | wander: seconds stopped between journeys |
 | `--resume` | continue an interrupted render from its last frame |
 | `--overwrite` | delete existing frames and start again |
-| `--settle` | content stops changing once it's on screen; see `morph.settle` |
+| `--settle` | nothing changes once it's in view; new surface is painted out of sight (see [Settled mode](#settled-mode)) |
 
 Output folder:
 
@@ -517,7 +518,10 @@ it shows up in the video.
 ### `[growth]`: filling in the frontier
 
 When the camera moves, a sliver of new surface is uncovered on the leading
-side and painted in by inpainting under a soft mask.
+side and painted in by inpainting under a soft mask. With `morph.settle`,
+new surface is instead painted in blocks out of view (see
+[Settled mode](#settled-mode)), using `strength`, `steps` and the last three
+settings below. `reach_x`/`reach_y` aren't used then.
 
 | Setting | Default | Description |
 |---|---|---|
@@ -525,19 +529,21 @@ side and painted in by inpainting under a soft mask.
 | `reach_y` | `16` | Same for a top or bottom leading edge. For wandering cameras, set it equal to `reach_x` (e.g. both 48), since any edge can lead. |
 | `strength` | `0.85` | How freely the frontier is invented. Lower makes new surface follow the noisy seed more closely; 1.0 invents it completely. |
 | `steps` | `20` | Diffusion steps for the fill. More steps add a little detail but take proportionally longer. |
+| `ahead` | `192` | *settle:* px of ready-made surface kept beyond every edge of the view. It's the space new blocks are painted in, out of sight. Larger means fewer, bigger blocks, but a larger working buffer (view + 2 × ahead each way). |
+| `renew_at` | `48` | *settle:* when the ready-made surface on any side has shrunk to this many px, everything unpainted is painted. Each block is then about `ahead − renew_at` px deep. Raise it for very fast cameras, so a block is always ready in time. |
+| `refine` | `1` | *settle:* light tidying passes over each new block (at `morph.strength`) before it's seen. 0 for the raw first pass; 2 or more for smoother, more resolved blocks. |
 
 ### `[morph]`: keeping the surface alive
 
 Every frame, the whole surface is lightly re-imagined so existing detail
 slowly evolves. Turn on `settle` to have things stay exactly as they are once
-they've arrived, so only the edge where new surface forms keeps changing.
+they come into view (see [Settled mode](#settled-mode)).
 
 | Setting | Default | Description |
 |---|---|---|
 | `strength` | `0.30` | **The main "feel" control.** The fraction of each frame re-imagined. 0.15–0.25 is calm: detail persists and drifts slowly. 0.3 is gently dreamlike. 0.4 and above is restless: shapes melt and reform quickly. |
 | `steps` | `20` | Diffusion steps for the morph. Only `strength × steps` are actually run per frame (6 at the defaults). |
-| `settle` | `false` | `false`: everything on screen keeps morphing. `true`: content stops changing once it has arrived. New surface still forms and evolves at the leading edge, then locks in place and only slides with the camera. Settled pixels are copied unchanged from frame to frame, so they don't soften or drift either. While a wandering camera is paused, the picture holds completely still and those frames cost almost nothing. `--settle` turns it on from the command line. |
-| `settle_band` | `32` | *settle:* px beyond the fill zone over which arriving content gradually locks, so there's no visible line where it freezes. With 0 it locks right at the edge of the fill zone; larger values let new content keep evolving a little longer after it appears. |
+| `settle` | `false` | `false`: everything on screen keeps morphing. `true`: nothing changes once it's in view. New surface is painted in blocks just out of sight, arrives finished, and then only slides. Frames between blocks need no diffusion, so settled renders are many times faster. `--settle` turns it on from the command line. See [Settled mode](#settled-mode). |
 
 ### `[feedback]`: the loop between frames
 
@@ -622,6 +628,43 @@ are. So the frame never jumps when direction changes.
 
 ---
 
+## Settled mode
+
+With `morph.settle = true` (or `--settle`), whatever comes into view stays
+exactly as it is and only slides with the camera. Only new surface is ever
+created, and it's created out of sight:
+
+1. The working buffer is the view plus a margin of ready-made surface on
+   every side (`growth.ahead`, 192 px by default).
+2. As the camera moves, the buffer slides, and the far edge of the margin on
+   the side it's heading towards becomes unpainted.
+3. When the ready-made surface on that side has shrunk to `growth.renew_at`
+   px, the unpainted area is painted in one go. Each 512 px window takes most
+   of its area from existing surface as context, so SD can compose whole
+   objects rather than extend the edge beside it.
+   - **rough pass:** inpainting at `growth.strength`, blending a little way
+     into hidden existing surface so there's no seam;
+   - **tidy passes:** `growth.refine` light passes at `morph.strength`.
+
+   The colour shift those passes cause is measured on the untouched context
+   and undone, so new blocks match what's already there.
+4. Visible pixels are never touched. A test over 240 frames of wandering
+   found zero change to any pixel once it was in view.
+
+With the camera at 3 px/frame, a block is painted roughly every 50 frames,
+and the frames in between are just a slide. In testing, a 10-second wander
+rendered in about 5 minutes, against about 35 minutes for the morphing mode.
+Nothing in view is ever still forming, so the video uses the whole view
+without leaving out any edges. Less enlargement means a slightly sharper
+picture.
+
+Why not just stop morphing? Growing new surface a few pixels per frame and
+freezing it straight away turns into stripes: SD can't compose an object in a
+3 px sliver, so it continues the edge beside it. Painting whole blocks avoids
+that.
+
+---
+
 ## Colour stability
 
 Colour is held steady automatically. With the defaults there's nothing to
@@ -702,6 +745,7 @@ about 10.7 GB usable GPU memory):
 | Still image, 512px, 20 steps | ≈ 8 s | — |
 | Render frame, camera moving (fill + morph) | ≈ 9.7 s | — |
 | Render frame, camera at rest (morph only) | ≈ 3.3 s | — |
+| Settled mode (`--settle`): frame between blocks / one block (4 windows) | ≈ 0.7 s / ≈ 40 s; 10 s of wander ≈ 5 min | — |
 | Still image on the CPU backend instead (fp32, the BC-250's own 6-core CPU), 512px | ≈ 8–10 s per diffusion step, ≈ 3 min for 20 steps | — |
 
 The first run of anything is slower while RADV compiles shaders. They're
@@ -747,6 +791,7 @@ panorama-dream/
     train.py      LoRA training
     sample.py     still test images
     motion.py     camera motion (drift, wander)
+    lookahead.py  settled mode: painting new surface in blocks out of view
     render.py     the panorama renderer
   scenes/
     example.toml          every setting written out, steady drift

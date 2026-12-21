@@ -21,7 +21,7 @@ from PIL import Image, ImageFilter
 
 from . import device as backends
 from . import models
-from . import motion
+from . import lookahead, motion
 
 RESTING = 0.05  # px/frame: slower than this on both axes counts as standing still
 
@@ -40,13 +40,15 @@ SCENE_DEFAULTS = {
                "speed": [1.5, 4.0], "ramp": [1.0, 2.0], "cruise": [4.0, 10.0],
                "pause": [0.5, 1.5], "direction_change": [60, 180]},
     # frontier fill: how far the soft mask reaches in from a leading edge (px),
-    # inpaint strength and steps
-    "growth": {"reach_x": 64, "reach_y": 16, "strength": 0.85, "steps": 20},
+    # inpaint strength and steps. With morph.settle, new surface is instead
+    # painted in blocks out of view: `ahead` px of ready-made surface is kept
+    # beyond every edge, a block is painted when it shrinks to `renew_at` px,
+    # and each block gets `refine` light tidying passes before it is seen
+    "growth": {"reach_x": 64, "reach_y": 16, "strength": 0.85, "steps": 20,
+               "ahead": 192, "renew_at": 48, "refine": 1},
     # light re-imagining each frame. settle = false: the whole surface keeps
-    # morphing. settle = true: content stops changing once it has arrived;
-    # only the fill zone, plus a fade of settle_band px beyond it, still
-    # evolves, and everything further in is kept exactly as it was
-    "morph": {"strength": 0.30, "steps": 20, "settle": False, "settle_band": 32},
+    # morphing. settle = true: content never changes once it is in view
+    "morph": {"strength": 0.30, "steps": 20, "settle": False},
     # palette: colour reference every frame is locked to, "first" (the opening
     # frame) or a folder of images (e.g. the training tiles). palette_lock 1.0
     # restores the reference's per-channel average and contrast every frame;
@@ -156,28 +158,6 @@ def lock_colours(surface, signature, amount, band_rows, band_even):
     return Image.fromarray(numpy.clip(pixels, 0, 255).round().astype(numpy.uint8))
 
 
-def settling_mask(wide, tall, heading_x, heading_y, reach_x, reach_y, band):
-    """Where a settling surface may still change, as floats in 0..1: fully
-    within the fill reach of the leading edge(s), fading to nothing over
-    `band` px further in. Everything beyond is settled and kept as it was."""
-    def along(length, reach, heading):
-        if heading == 0:
-            return numpy.zeros(length)
-        distance = numpy.arange(length, dtype=numpy.float32)
-        if heading > 0:
-            distance = distance[::-1]
-        return numpy.clip(1 - (distance - reach) / max(band, 1), 0, 1)
-    return numpy.maximum(along(wide, reach_x, heading_x)[None, :],
-                         along(tall, reach_y, heading_y)[:, None])[:, :, None]
-
-
-def blend_by(weights, fresh, kept):
-    """fresh where weights is 1, kept where it is 0, mixed in between."""
-    mixed = (numpy.asarray(fresh, dtype=numpy.float32) * weights
-             + numpy.asarray(kept, dtype=numpy.float32) * (1 - weights))
-    return Image.fromarray(numpy.clip(mixed, 0, 255).round().astype(numpy.uint8))
-
-
 def hidden_edges(camera_cfg):
     """Edges that may still be forming, which the video therefore leaves out.
     Fixed for the whole render so the framing never jumps when direction changes."""
@@ -241,6 +221,76 @@ def make_movie(frames_dir, fps, crf, movie):
 
 # ------------------------------------------------------------------ main loop
 
+def run_settled(scene, title, output, surface_dir, frames_dir, finished,
+                extender, morpher, wording):
+    """morph.settle: paint new surface in blocks out of view (see lookahead.py)."""
+    size_cfg, camera_cfg, grow_cfg = scene["canvas"], scene["camera"], scene["growth"]
+    morph_cfg, loop_cfg, run_cfg = scene["morph"], scene["feedback"], scene["run"]
+    frame_count, base_seed = run_cfg["frames"], run_cfg["seed"]
+    ahead = lookahead.Lookahead(size_cfg["width"], size_cfg["height"],
+                                grow_cfg["ahead"], grow_cfg["renew_at"])
+    known_file = os.path.join(output, "painted.png")  # which buffer pixels exist, for --resume
+    rough = (grow_cfg["strength"], grow_cfg["steps"])
+    tidy = (morph_cfg["strength"], morph_cfg["steps"], grow_cfg["refine"])
+    chance = numpy.random.default_rng(base_seed + 7)
+
+    def paint_out_of_view(number):
+        began = time.time()
+        windows = ahead.paint(extender, morpher, wording, rough, tidy, base_seed + 10_000 * number,
+                              chance, loop_cfg["fill_noise"], backends.noise_source)
+        print(f"  painted {windows} new block window(s) out of view in {time.time() - began:.1f}s",
+              flush=True)
+
+    def keep(index, nudge=(0.0, 0.0)):
+        ahead.picture().save(os.path.join(surface_dir, f"{index:05d}.png"))
+        ahead.known_map().save(known_file)
+        ahead.video_frame(scene["video"], nudge).save(os.path.join(frames_dir, f"{index:05d}.png"))
+
+    if finished:
+        first = int(finished[-1][:5]) + 1
+        if not os.path.exists(known_file):
+            raise SystemExit(f"{output} wasn't rendered with morph.settle; use --overwrite")
+        ahead.restore(Image.open(os.path.join(surface_dir, finished[-1])), Image.open(known_file))
+        print(f"resuming at frame {first}")
+    else:
+        first = 1
+        plain = Image.new("RGB", (size_cfg["width"], size_cfg["height"]),
+                          tuple(int(c) for c in loop_cfg["ground"]))
+        opening = morpher(image=plain, strength=1.0, num_inference_steps=morph_cfg["steps"],
+                          generator=backends.noise_source(base_seed), **wording).images[0]
+        ahead.place_view(opening)
+        print(f"settled: keeping {grow_cfg['ahead']} px of surface ready beyond every edge")
+        paint_out_of_view(0)
+        keep(0)
+
+    camera = motion.from_scene(camera_cfg, base_seed, scene["video"]["fps"])
+    carry_x = carry_y = 0.0
+    for _unused in range(1, first):  # on resume, replay the path up to where it stopped
+        vel_x, vel_y = next(camera)
+        carry_x, carry_y = carry_x + vel_x - int(carry_x + vel_x), carry_y + vel_y - int(carry_y + vel_y)
+    blocks = 1
+    loop_began = time.time()
+    for index in range(first, frame_count):
+        vel_x, vel_y = next(camera)
+        carry_x += vel_x
+        carry_y += vel_y
+        whole_x, whole_y = int(carry_x), int(carry_y)
+        carry_x -= whole_x
+        carry_y -= whole_y
+        ahead.slide(-whole_x, -whole_y)
+        if ahead.running_low():
+            paint_out_of_view(blocks)
+            blocks += 1
+        keep(index, (carry_x, carry_y))
+        per_frame = (time.time() - loop_began) / (index - first + 1)
+        print(f"frame {index + 1}/{frame_count}  v=({vel_x:+.2f},{vel_y:+.2f})  "
+              f"{per_frame:.1f}s/frame  {per_frame * (frame_count - index - 1) / 60:.1f} min left",
+              flush=True)
+
+    make_movie(frames_dir, scene["video"]["fps"], scene["video"]["crf"],
+               os.path.join(output, f"{title}.mp4"))
+
+
 def execute(opts):
     scene = read_scene(opts.scene)
     if opts.frames:
@@ -279,7 +329,6 @@ def execute(opts):
                                           run_cfg["frames"], run_cfg["seed"])
     edges = hidden_edges(camera_cfg)
     masks = {}  # one soft mask per leading-edge combination, made when first needed
-    settle_zones = {}  # likewise for where a settling surface may still change
     settling = bool(morph_cfg["settle"])
     wording = dict(prompt=words_cfg["text"], negative_prompt=words_cfg["negative"],
                    guidance_scale=words_cfg["guidance"])
@@ -289,6 +338,9 @@ def execute(opts):
     extender, morpher = models.painters(model_cfg["base"], chosen,
                                         model_cfg["lora"] or None, model_cfg["lora_scale"])
     print(f"model ready in {time.time() - began:.1f}s")
+    if settling:
+        return run_settled(scene, title, output, surface_dir, frames_dir, finished,
+                           extender, morpher, wording)
 
     def keep(index, surface, nudge=(0.0, 0.0)):
         surface.save(os.path.join(surface_dir, f"{index:05d}.png"))
@@ -334,15 +386,6 @@ def execute(opts):
                    direction_of(vel_y) if abs(vel_y) >= RESTING else 0)
         # a whole-pixel step always uncovers a sliver, even while easing to a stop
         heading = (heading[0] or direction_of(whole_x), heading[1] or direction_of(whole_y))
-        if settling and heading == (0, 0):
-            # settled and nothing arriving: the picture stays exactly as it is
-            keep(index, surface, (carry_x, carry_y))
-            per_frame = (time.time() - loop_began) / (index - first + 1)
-            print(f"frame {index + 1}/{frame_count}  v=({vel_x:+.2f},{vel_y:+.2f})  settled  "
-                  f"{per_frame:.1f}s/frame  {per_frame * (frame_count - index - 1) / 60:.1f} min left",
-                  flush=True)
-            continue
-        arrived = surface  # exactly what was already there, slid into place
         if loop_cfg["blur"] > 0:  # softening the feedback stops artefact lines reinforcing
             surface = surface.filter(ImageFilter.GaussianBlur(loop_cfg["blur"]))
         if heading != (0, 0):  # standing still uncovers nothing, so no frontier fill
@@ -360,11 +403,6 @@ def execute(opts):
                           **wording).images[0]
         surface = lock_colours(surface, signature, loop_cfg["palette_lock"],
                                loop_cfg["band_rows"], loop_cfg["band_even"])
-        if settling:  # take only the arriving zone from the new frame
-            if heading not in settle_zones:
-                settle_zones[heading] = settling_mask(wide, tall, *heading, grow_cfg["reach_x"],
-                                                      grow_cfg["reach_y"], morph_cfg["settle_band"])
-            surface = blend_by(settle_zones[heading], surface, arrived)
         # carry_x/carry_y: how far the camera has gone beyond the whole pixels applied
         keep(index, surface, (carry_x, carry_y))
 

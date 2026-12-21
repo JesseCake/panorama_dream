@@ -28,12 +28,14 @@ reach_x = 64       # px the soft fill reaches in from a left/right leading edge
 reach_y = 16       # px the soft fill reaches in from a top/bottom leading edge
 strength = 0.85
 steps = 20
+ahead = 192        # settle only: px of ready-made surface kept out of view on every side
+renew_at = 48      # settle only: paint the next block when that shrinks to this many px
+refine = 1         # settle only: tidying passes over each new block before it's seen
 
 [morph]
 strength = 0.30    # 0.2 = calm and steady, 0.4+ = restless and dreamy
 steps = 20
-settle = false     # true: things stay as they are once they've arrived; only the edge changes
-settle_band = 32   # px over which arriving content gradually locks in place
+settle = false     # true: nothing changes once in view; new surface is painted out of sight
 
 [feedback]
 blur = 0.4
