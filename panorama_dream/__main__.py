@@ -66,6 +66,16 @@ def cli():
     teaching.add_argument("--max-skips", type=int, default=20,
                           help="give up after this many unusable updates in a row")
     teaching.add_argument("--seed", type=int, default=42)
+    on_off = argparse.BooleanOptionalAction
+    teaching.add_argument("--progress-check", action=on_off, default=True,
+                          help="score the same tiles with the same noise every 100 updates, and warn "
+                               "if it gets worse (default on)")
+    teaching.add_argument("--learning-check", action=on_off, default=True,
+                          help="warn if gradients vanish or explode, or nothing changes (default on)")
+    teaching.add_argument("--preview", action=on_off, default=False,
+                          help="paint a test picture with every snapshot (default off)")
+    teaching.add_argument("--overfit-check", action=on_off, default=False,
+                          help="keep a tenth of the tiles out of training, to notice memorising (default off)")
 
     stills = commands.add_parser("sample", help="generate still test images")
     stills.add_argument("prompt")

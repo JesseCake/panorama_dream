@@ -22,6 +22,7 @@ import torch
 import torch.nn.functional as nnf
 from PIL import Image
 
+from . import checks
 from . import device as backends
 from . import lorafile
 
@@ -121,10 +122,12 @@ def execute(opts):
     tiles = read_tiles(opts.tiles, opts.size)
     clock.say(f"{len(tiles)} tiles from {opts.tiles}; compressing to latents")
     codes = to_latent_space(opts.base, tiles, backend)
+    usual_detail = checks.tile_detail(tiles) if opts.preview else None
 
-    word_ids = CLIPTokenizer.from_pretrained(opts.base, subfolder="tokenizer")
-    word_ids = word_ids(opts.word, padding="max_length", max_length=word_ids.model_max_length,
-                        truncation=True, return_tensors="pt").input_ids
+    tokenizer = CLIPTokenizer.from_pretrained(opts.base, subfolder="tokenizer")
+    word_ids, blank_ids = (tokenizer(text, padding="max_length", max_length=tokenizer.model_max_length,
+                                     truncation=True, return_tensors="pt").input_ids
+                           for text in (opts.word, ""))
     encoder = CLIPTextModel.from_pretrained(opts.base, subfolder="text_encoder",
                                             variant="fp16", torch_dtype=torch.float32)
     if opts.text_lora:
@@ -132,12 +135,13 @@ def execute(opts):
         encoder.to(backend)
         # (no .train(): transformers 5 rejects unfamiliar backends there, and
         # SD1.5's CLIP has no dropout, so eval mode learns identically)
-        word_ids = word_ids.to(backend)
-        frozen_context = None
+        word_ids, blank_ids = word_ids.to(backend), blank_ids.to(backend)
+        frozen_context = frozen_blank = None
     else:
         encoder_weights = []
         with torch.no_grad():
             frozen_context = encoder(word_ids)[0].to(backend, half)
+            frozen_blank = encoder(blank_ids)[0].to(backend, half)
         encoder = None
 
     denoiser = UNet2DConditionModel.from_pretrained(opts.base, subfolder="unet", variant="fp16",
@@ -155,14 +159,19 @@ def execute(opts):
         rate_groups.append({"params": encoder_weights, "lr": opts.text_lr})
     optimiser = torch.optim.AdamW(rate_groups, weight_decay=1e-2)
 
-    per_pass = math.ceil(len(tiles) * opts.repeats / opts.batch)
+    shown, hidden = (checks.split_tiles(len(tiles), opts.seed) if opts.overfit_check
+                     else (list(range(len(tiles))), []))
+    if opts.overfit_check:
+        clock.say(f"overfitting check: {len(hidden)} tiles kept out of training" if hidden
+                  else "overfitting check: off, since it needs at least 10 tiles")
+    per_pass = math.ceil(len(shown) * opts.repeats / opts.batch)
     planned = opts.steps or per_pass * opts.epochs
     decay = torch.optim.lr_scheduler.LambdaLR(
         optimiser, lambda n: 0.5 * (1 + math.cos(math.pi * min(n, planned) / planned)))
 
     # fp32 has room for small gradients, so only half precision needs the scale
     scale = LossScale(opts.loss_scale if half == torch.float16 else 1.0)
-    tally = {"done": 0, "smoothed": None, "discarded": 0}
+    tally = {"done": 0, "smoothed": None, "discarded": 0, "warnings": 0}
 
     def snapshot(target):
         if not all(torch.isfinite(weight).all().item() for weight in learnable):
@@ -177,11 +186,73 @@ def execute(opts):
         clock.say(f"SAVED OK {tally['done']}/{planned}: {target} "
                   f"(smoothed loss {tally['smoothed']:.4f}, discarded {tally['discarded']})")
 
+    def predict(blended, level, context=None):
+        if context is None:
+            context = encoder(word_ids)[0].to(half) if encoder_weights else frozen_context
+            context = context.expand(len(level), -1, -1)
+        return denoiser(blended.to(backend, half), level.to(backend), encoder_hidden_states=context).sample
+
+    def warn(text):
+        tally["warnings"] += 1
+        clock.say(f"WARNING at update {tally['done']}: {text}")
+
+    progress = (checks.FixedScore(codes[shown], keep_fraction, opts.batch, opts.seed)
+                if opts.progress_check else None)
+    unseen = checks.FixedScore(codes[hidden], keep_fraction, opts.batch, opts.seed) if hidden else None
+    gradients = checks.GradientWatch() if opts.learning_check else None
+    last_look = {"weights": checks.fingerprint(learnable) if opts.learning_check else None, "worse": 0}
+
+    def check_up():
+        if progress:
+            score = progress.measure(predict)
+            clock.say(f"progress score {score:.4f} (start {progress.first:.4f}, best {progress.best:.4f}; "
+                      f"lower is better)")
+            if not math.isfinite(score):
+                warn("the progress score is not a number")
+            elif score > 1.05 * progress.first:
+                warn("the progress score is worse than before training started; an earlier snapshot "
+                     "or a lower --lr may be better")
+            elif score > 1.25 * progress.best:
+                warn("the progress score is well above its best; training may be coming apart")
+        if unseen:
+            score = unseen.measure(predict)
+            clock.say(f"hidden tiles {score:.4f} (start {unseen.first:.4f}, best {unseen.best:.4f})")
+            last_look["worse"] = last_look["worse"] + 1 if score > 1.05 * unseen.best else 0
+            if last_look["worse"] == 2:
+                warn("it is getting worse at tiles it hasn't seen, so it may be memorising the others; "
+                     "an earlier snapshot may be better")
+        if opts.learning_check and tally["done"]:
+            weights = checks.fingerprint(learnable)
+            if torch.equal(weights, last_look["weights"]):
+                warn("the LoRA hasn't changed since the last check, so nothing is being learned")
+            last_look["weights"] = weights
+            for name, group in (("denoiser", denoiser_weights), ("text encoder", encoder_weights)):
+                grads = [weight.grad for weight in group if weight.grad is not None]
+                if grads and not checks.fingerprint(grads).any():
+                    warn(f"the {name} is getting no gradient")
+
+    def preview(target):
+        if not opts.preview:
+            return
+        try:  # a test picture is never worth losing the training for
+            with torch.no_grad():
+                worded, blank = ((encoder(ids)[0].to(half) for ids in (word_ids, blank_ids)) if encoder_weights
+                                 else (frozen_context, frozen_blank))
+            picture = checks.paint(opts.base, predict, worded, blank, opts.size, opts.seed)
+            picture.save(checks.beside(target))
+            clock.say(f"test picture: {checks.beside(target)}")
+            trouble = checks.picture_trouble(picture, usual_detail)
+            if trouble:
+                warn(f"the test picture {trouble}; training may have broken, whatever the loss says")
+        except Exception as problem:
+            clock.say(f"no test picture: {type(problem).__name__}: {problem}")
+
+    check_up()
     clock.say(f"training for {planned} updates, {opts.batch} tiles each")
     deck, bad_run, began = [], 0, time.time()
     while tally["done"] < planned:
         if not deck:
-            deck = list(range(len(tiles))) * opts.repeats
+            deck = shown * opts.repeats
             random.shuffle(deck)
         picks = [deck.pop() for _unused in range(min(opts.batch, len(deck)))]
         clean = codes[picks]
@@ -203,9 +274,13 @@ def execute(opts):
         if sound:
             (error * scale.factor).backward()
             scale.unscale(learnable)
-            sound = math.isfinite(torch.nn.utils.clip_grad_norm_(learnable, 1.0).item())
+            gradient_size = torch.nn.utils.clip_grad_norm_(learnable, 1.0).item()
+            sound = math.isfinite(gradient_size)
             scale.record(sound)
         if sound:
+            trouble = gradients.record(gradient_size) if gradients else None
+            if trouble:
+                warn(trouble)
             optimiser.step()
             bad_run = 0
             prior = tally["smoothed"]
@@ -233,6 +308,10 @@ def execute(opts):
         if opts.every and done % opts.every == 0 and done < planned:
             stem, suffix = os.path.splitext(opts.out)
             snapshot(f"{stem}-{done:05d}{suffix}")
+            preview(f"{stem}-{done:05d}{suffix}")
+        if done % checks.CHECK_EVERY == 0 or done == planned:
+            check_up()
 
     snapshot(opts.out)
-    clock.say(f"finished ({tally['discarded']} updates discarded)")
+    preview(opts.out)
+    clock.say(f"finished ({tally['discarded']} updates discarded, {tally['warnings']} warnings)")
