@@ -291,6 +291,9 @@ def run_settled(scene, title, output, surface_dir, frames_dir, finished,
                os.path.join(output, f"{title}.mp4"))
 
 
+TRIES = 4  # attempts at a frame that comes out blank, before giving up
+
+
 def execute(opts):
     scene = read_scene(opts.scene)
     if opts.frames:
@@ -392,22 +395,33 @@ def execute(opts):
             if heading not in masks:
                 masks[heading] = frontier_mask(wide, tall, *heading,
                                                grow_cfg["reach_x"], grow_cfg["reach_y"])
-            # handed on still in latent form: one VAE round trip per frame, not two
-            surface = extender(image=surface, mask_image=masks[heading], width=wide, height=tall,
-                               strength=grow_cfg["strength"], num_inference_steps=grow_cfg["steps"],
-                               generator=backends.noise_source(base_seed + 2 * index),
-                               output_type="latent", **wording).images
-        surface = morpher(image=surface, strength=morph_cfg["strength"],
-                          num_inference_steps=morph_cfg["steps"],
-                          generator=backends.noise_source(base_seed + 2 * index + 1),
-                          **wording).images[0]
+        for attempt in range(TRIES):
+            # the same noise first, since a one-off GPU fault won't repeat; then other noise
+            fresh = 0 if attempt < 2 else attempt * 1_000_003
+            grown = surface
+            if heading != (0, 0):
+                # handed on still in latent form: one VAE round trip per frame, not two
+                grown = extender(image=surface, mask_image=masks[heading], width=wide, height=tall,
+                                 strength=grow_cfg["strength"], num_inference_steps=grow_cfg["steps"],
+                                 generator=backends.noise_source(base_seed + 2 * index + fresh),
+                                 output_type="latent", **wording).images
+            grown = morpher(image=grown, strength=morph_cfg["strength"],
+                            num_inference_steps=morph_cfg["steps"],
+                            generator=backends.noise_source(base_seed + 2 * index + 1 + fresh),
+                            **wording).images[0]
+            # judged before the colour lock, which would disguise a blank frame
+            if not seems_empty(grown):
+                break
+            print(f"warning: frame {index + 1} came out blank (try {attempt + 1} of {TRIES})", flush=True)
+        else:
+            raise SystemExit(f"frame {index + 1} stayed blank after {TRIES} tries; the frames before it "
+                             f"are kept, so --resume continues from there")
+        surface = grown
         surface = lock_colours(surface, signature, loop_cfg["palette_lock"],
                                loop_cfg["band_rows"], loop_cfg["band_even"])
         # carry_x/carry_y: how far the camera has gone beyond the whole pixels applied
         keep(index, surface, (carry_x, carry_y))
 
-        if seems_empty(surface):
-            print(f"warning: frame {index} looks empty (NaN or collapsed feedback)")
         per_frame = (time.time() - loop_began) / (index - first + 1)
         print(f"frame {index + 1}/{frame_count}  v=({vel_x:+.2f},{vel_y:+.2f})  "
               f"{per_frame:.1f}s/frame  {per_frame * (frame_count - index - 1) / 60:.1f} min left",
