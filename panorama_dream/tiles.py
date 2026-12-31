@@ -1,5 +1,6 @@
 """Turn a folder of photos into square training tiles."""
 
+import math
 import os
 import random
 import re
@@ -36,9 +37,27 @@ def several_squares(photo, count, dice):
     return squares[:count]
 
 
+def even_squares(photo, count, view, dice):
+    """Squares all `view` px wide, so the subject keeps one scale. The photo is
+    divided into a grid with room for them all, and each comes from its own cell."""
+    wide, tall = photo.size
+    edge = min(view, wide, tall)
+    columns = min(range(1, count + 1),
+                  key=lambda n: abs(n / math.ceil(count / n) - wide / tall))
+    rows = math.ceil(count / columns)
+    squares = []
+    for cell in sorted(dice.sample(range(columns * rows), count)):
+        from_left = int((cell % columns + dice.random()) / columns * (wide - edge))
+        from_top = int((cell // columns + dice.random()) / rows * (tall - edge))
+        squares.append(photo.crop((from_left, from_top, from_left + edge, from_top + edge)))
+    return squares
+
+
 def execute(opts):
     if opts.crops < 1:
         raise SystemExit("--crops must be 1 or more")
+    if opts.view < 0:
+        raise SystemExit("--view must be 1 or more")
     dice = random.Random(opts.seed)
     sources = sorted(name for name in os.listdir(opts.photos)
                      if os.path.splitext(name)[1].lower() in PHOTO_TYPES)
@@ -61,8 +80,12 @@ def execute(opts):
         except Exception as problem:  # unreadable file: report it and carry on
             print(f"  skip {name}: {problem}")
             continue
-        squares = ([largest_centred_square(photo)] if opts.crops == 1
-                   else several_squares(photo, opts.crops, dice))
+        if opts.view:
+            squares = even_squares(photo, opts.crops, opts.view, dice)
+        elif opts.crops == 1:
+            squares = [largest_centred_square(photo)]
+        else:
+            squares = several_squares(photo, opts.crops, dice)
         if min(square.width for square in squares) < opts.size:
             undersized.append(name)
         used += 1

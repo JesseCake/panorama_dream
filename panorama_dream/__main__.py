@@ -32,6 +32,9 @@ def cli():
     tiling.add_argument("--crops", type=int, default=1,
                         help="tiles per photo: 1 = the centre square; more adds wide and close-up "
                              "crops, to train from few photos (try 6)")
+    tiling.add_argument("--view", type=int, default=0, metavar="PX",
+                        help="cut every tile from a square this many photo px wide, so they all "
+                             "show the subject at one scale (use with --crops)")
     tiling.add_argument("--seed", type=int, default=42, help="picks where close-up crops fall")
     tiling.add_argument("--overwrite", action="store_true")
 
