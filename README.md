@@ -397,6 +397,7 @@ pd train TILES --word WORD --out FILE.safetensors [options]
 | `--lr` | 1e-4 | denoiser adapter learning rate |
 | `--text-lora` / `--no-text-lora` | on | also adapt the text encoder, so the trigger word itself is learned |
 | `--text-lr` | 5e-5 | text-encoder adapter learning rate |
+| `--loss-scale` | 4096 | starting loss scale, adjusted as it trains; 1 turns it off (always off on the CPU, which trains in fp32) |
 | `--max-skips` | 20 | give up after this many unusable updates in a row |
 | `--size` | 512 | training resolution |
 | `--seed` | 42 | random seed |
@@ -706,6 +707,10 @@ There's no need to fight colour drift in the prompt, e.g. by putting
 - **Precision:** on GPUs the frozen denoiser weights are fp16 to save memory
   (fp32 on the CPU). The frozen text encoder is always fp32, since fp16 there
   overflowed in testing, and all trainable adapter weights are fp32.
+- **Loss scaling:** gradients are often too small for fp16, which rounds them
+  coarsely or to zero. The loss is multiplied by a scale before the backward
+  pass and the gradients divided by it in fp32. The scale halves when an update
+  overflows and doubles after 500 updates without one.
 - **Safety net:** an update whose loss or gradient isn't finite is discarded
   rather than applied, so one numerical hiccup can't poison every weight.
   Every save is checked before it's written.

@@ -5,7 +5,9 @@ Plain PyTorch + diffusers + peft, so it runs on any backend device.py offers.
 
 Precision: frozen denoiser weights in fp16 (memory), frozen text encoder in
 fp32 (gradients pass through it, and fp16 there overflowed in testing), all
-trainable adapter weights in fp32. An update whose loss or gradient isn't
+trainable adapter weights in fp32. The loss is scaled up before the backward
+pass and the gradients back down in fp32, since fp16 loses values as small as
+unscaled gradients. An update whose loss or gradient isn't
 finite is discarded rather than applied, and every snapshot is checked before
 it is written.
 """
@@ -82,6 +84,29 @@ def adapter_weights(network):
     return get_peft_model_state_dict(network)
 
 
+class LossScale:
+    """The factor the loss is multiplied by for the backward pass: halved when
+    an update overflows, doubled after a long run without one."""
+    CEILING = 65536.0
+    PATIENCE = 500
+
+    def __init__(self, start):
+        self.factor, self.adapts, self.streak = float(start), start > 1, 0
+
+    def unscale(self, weights):
+        if self.factor != 1.0:
+            torch._foreach_mul_([w.grad for w in weights if w.grad is not None], 1.0 / self.factor)
+
+    def record(self, sound):
+        if not self.adapts:
+            return
+        self.streak = self.streak + 1 if sound else 0
+        if not sound:
+            self.factor = max(1.0, self.factor / 2)
+        elif self.streak >= self.PATIENCE:
+            self.factor, self.streak = min(self.CEILING, self.factor * 2), 0
+
+
 def execute(opts):
     from diffusers import DDPMScheduler, UNet2DConditionModel
     from transformers import CLIPTextModel, CLIPTokenizer
@@ -135,6 +160,8 @@ def execute(opts):
     decay = torch.optim.lr_scheduler.LambdaLR(
         optimiser, lambda n: 0.5 * (1 + math.cos(math.pi * min(n, planned) / planned)))
 
+    # fp32 has room for small gradients, so only half precision needs the scale
+    scale = LossScale(opts.loss_scale if half == torch.float16 else 1.0)
     tally = {"done": 0, "smoothed": None, "discarded": 0}
 
     def snapshot(target):
@@ -174,8 +201,10 @@ def execute(opts):
         error_value = error.item()
         sound = math.isfinite(error_value)
         if sound:
-            error.backward()
+            (error * scale.factor).backward()
+            scale.unscale(learnable)
             sound = math.isfinite(torch.nn.utils.clip_grad_norm_(learnable, 1.0).item())
+            scale.record(sound)
         if sound:
             optimiser.step()
             bad_run = 0
@@ -186,7 +215,7 @@ def execute(opts):
             bad_run += 1
             tally["discarded"] += 1
             clock.say(f"update {tally['done'] + 1}: loss or gradient not finite, discarded "
-                      f"({bad_run} in a row, {tally['discarded']} in all)")
+                      f"({bad_run} in a row, {tally['discarded']} in all; loss scale now {scale.factor:g})")
             if bad_run >= opts.max_skips:
                 clock.say(f"GIVING UP: {bad_run} unusable updates in a row")
                 raise SystemExit(3)
@@ -199,6 +228,8 @@ def execute(opts):
             clock.say(f"update {done}/{planned} loss {error_value:.4f} "
                       f"(smoothed {tally['smoothed'] or float('nan'):.4f}) "
                       f"{each:.2f}s each, {each * (planned - done) / 60:.1f} min to go")
+            if done % 500 == 0 or done == planned:
+                clock.say(f"loss scale {scale.factor:g}")
         if opts.every and done % opts.every == 0 and done < planned:
             stem, suffix = os.path.splitext(opts.out)
             snapshot(f"{stem}-{done:05d}{suffix}")

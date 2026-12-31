@@ -48,6 +48,8 @@ def cli():
     teaching.add_argument("--batch", type=int, default=2)
     teaching.add_argument("--steps", type=int, default=0, help="fixed update count (overrides epochs)")
     teaching.add_argument("--every", type=int, default=0, help="save a snapshot every N updates")
+    teaching.add_argument("--loss-scale", type=float, default=4096.0,
+                          help="starting loss scale for fp16 gradients, adjusted as it trains (1 = off)")
     teaching.add_argument("--max-skips", type=int, default=20,
                           help="give up after this many unusable updates in a row")
     teaching.add_argument("--seed", type=int, default=42)
