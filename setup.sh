@@ -148,7 +148,7 @@ say "installing the other requirements"
 
 say "checking the backend"
 cd "$HERE"
-"$py" -m panorama_dream devices 2>/dev/null | sed 's/^/   /'
+"$py" pano-dream devices 2>/dev/null | sed 's/^/   /'
 if ! "$py" - "$backend" <<'EOF' 2>/dev/null
 import sys
 import torch
@@ -170,9 +170,9 @@ fi
 # ---------------------------------------------------------------- weights
 if [ "$fetch_models" = 1 ]; then
     say "Stable Diffusion 1.5 weights"
-    "$py" -m panorama_dream download
+    "$py" pano-dream download
 else
-    say "skipping the SD 1.5 download (run later: $py -m panorama_dream download)"
+    say "skipping the SD 1.5 download (run later: python pano-dream download)"
 fi
 
 say "done"
@@ -180,9 +180,5 @@ cat <<EOF
 Run panorama-dream with:
 
     source "$venv/bin/activate"
-    python -m panorama_dream --help
-
-or set up the shortcut the README uses:
-
-    alias pd="$py -m panorama_dream"
+    python pano-dream --help
 EOF

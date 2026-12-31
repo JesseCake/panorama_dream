@@ -1,15 +1,20 @@
-"""panorama-dream command line: python -m panorama_dream <command> ..."""
+"""panorama-dream command line: python pano-dream <command> ..."""
 
 import argparse
+import os
 
 from .device import CHOICES
 
 WEIGHTS = "models/sd15"
 
 
+def folder_name(path):
+    return os.path.basename(os.path.abspath(path))
+
+
 def cli():
     parser = argparse.ArgumentParser(
-        prog="panorama-dream",
+        prog="python pano-dream",
         description="LoRA training and endless gliding panoramas with SD 1.5")
     parser.add_argument("--device", default="auto", choices=CHOICES,
                         help="compute backend (default auto: the first usable of "
@@ -27,7 +32,7 @@ def cli():
 
     tiling = commands.add_parser("tiles", help="crop and resize photos into square training tiles")
     tiling.add_argument("photos")
-    tiling.add_argument("dest")
+    tiling.add_argument("dest", nargs="?", help="folder for the tiles (default: tiles/<photo folder's name>)")
     tiling.add_argument("--size", type=int, default=512)
     tiling.add_argument("--crops", type=int, default=1,
                         help="tiles per photo: 1 = the centre square; more adds wide and close-up "
@@ -40,8 +45,9 @@ def cli():
 
     teaching = commands.add_parser("train", help="train a LoRA on a folder of tiles")
     teaching.add_argument("tiles")
-    teaching.add_argument("--word", required=True, help="trigger word, used as every tile's caption")
-    teaching.add_argument("--out", required=True, help="output .safetensors")
+    teaching.add_argument("--word", help="trigger word, used as every tile's caption "
+                                        "(default: the tiles folder's name)")
+    teaching.add_argument("--out", help="output .safetensors (default: loras/<tiles folder's name>.safetensors)")
     teaching.add_argument("--base", default=WEIGHTS)
     teaching.add_argument("--size", type=int, default=512)
     teaching.add_argument("--rank", type=int, default=32)
@@ -115,6 +121,15 @@ def cli():
     continuation.add_argument("--overwrite", action="store_true", help="discard existing frames")
 
     opts = parser.parse_args()
+    if opts.command == "tiles" and not opts.dest:
+        opts.dest = os.path.join("tiles", folder_name(opts.photos))
+    if opts.command == "train":
+        opts.word = opts.word or folder_name(opts.tiles)
+        if not opts.out:
+            opts.out = os.path.join("loras", folder_name(opts.tiles) + ".safetensors")
+            if os.path.exists(opts.out):  # a name nobody typed must not replace an hour's training
+                raise SystemExit(f"{opts.out} already exists; choose another name with --out")
+        print(f"trigger word: {opts.word}; saving to {opts.out}")
     # loaded on demand so `--help` and `tiles` don't pay for importing torch
     if opts.command == "devices":
         from . import device

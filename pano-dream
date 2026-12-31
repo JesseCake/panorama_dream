@@ -1,0 +1,6 @@
+#!/usr/bin/env python3
+"""Run panorama-dream: python pano-dream COMMAND ..."""
+from panorama_dream.__main__ import cli
+
+if __name__ == "__main__":
+    cli()
