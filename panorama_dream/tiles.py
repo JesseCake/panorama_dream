@@ -1,6 +1,8 @@
 """Turn a folder of photos into square training tiles."""
 
 import os
+import random
+import re
 
 from PIL import Image, ImageOps
 
@@ -14,7 +16,30 @@ def largest_centred_square(photo):
     return photo.crop((from_left, from_top, from_left + edge, from_top + edge))
 
 
+def several_squares(photo, count, dice):
+    """Up to two of the largest squares, from the photo's two ends (one, centred,
+    if the photo is nearly square), then close-ups half that size, taken from
+    each quarter of the photo in turn at a random spot."""
+    wide, tall = photo.size
+    edge = min(wide, tall)
+    if max(wide, tall) < 1.15 * edge:
+        squares = [largest_centred_square(photo)]
+    else:
+        squares = [photo.crop((0, 0, edge, edge)),
+                   photo.crop((wide - edge, tall - edge, wide, tall))]
+    close = edge // 2
+    for number in range(count - len(squares)):
+        right, low = number % 2, number // 2 % 2
+        from_left = right * (wide // 2) + dice.randint(0, wide // 2 - close)
+        from_top = low * (tall // 2) + dice.randint(0, tall // 2 - close)
+        squares.append(photo.crop((from_left, from_top, from_left + close, from_top + close)))
+    return squares[:count]
+
+
 def execute(opts):
+    if opts.crops < 1:
+        raise SystemExit("--crops must be 1 or more")
+    dice = random.Random(opts.seed)
     sources = sorted(name for name in os.listdir(opts.photos)
                      if os.path.splitext(name)[1].lower() in PHOTO_TYPES)
     if not sources:
@@ -23,7 +48,12 @@ def execute(opts):
     if any(name.endswith(".png") for name in os.listdir(opts.dest)) and not opts.overwrite:
         raise SystemExit(f"{opts.dest} already has tiles; pass --overwrite to replace them")
 
-    made, undersized = 0, []
+    if opts.overwrite:  # a shorter new set must not leave old tiles behind it
+        for name in os.listdir(opts.dest):
+            if re.fullmatch(r"\d{4,}\.png", name):
+                os.remove(os.path.join(opts.dest, name))
+
+    made, used, undersized = 0, 0, []
     for name in sources:
         try:
             photo = ImageOps.exif_transpose(Image.open(os.path.join(opts.photos, name)))
@@ -31,16 +61,19 @@ def execute(opts):
         except Exception as problem:  # unreadable file: report it and carry on
             print(f"  skip {name}: {problem}")
             continue
-        photo = largest_centred_square(photo)
-        if photo.width < opts.size:
+        squares = ([largest_centred_square(photo)] if opts.crops == 1
+                   else several_squares(photo, opts.crops, dice))
+        if min(square.width for square in squares) < opts.size:
             undersized.append(name)
-        made += 1
-        tile_name = f"{made:04d}.png"  # numbered by tiles made, so never any gaps
-        photo.resize((opts.size, opts.size), Image.LANCZOS).save(os.path.join(opts.dest, tile_name))
-        print(f"  {name} -> {tile_name}")
+        used += 1
+        for square in squares:
+            made += 1
+            tile_name = f"{made:04d}.png"  # numbered by tiles made, so never any gaps
+            square.resize((opts.size, opts.size), Image.LANCZOS).save(os.path.join(opts.dest, tile_name))
+            print(f"  {name} -> {tile_name}")
 
-    print(f"{made} tiles in {opts.dest} ({len(sources) - made} skipped)")
+    print(f"{made} tiles from {used} photos in {opts.dest} ({len(sources) - used} photos skipped)")
     if undersized:
         listed = ", ".join(undersized[:5]) + (" ..." if len(undersized) > 5 else "")
-        print(f"warning: {len(undersized)} photos were under {opts.size}px and had to be "
+        print(f"warning: {len(undersized)} photos had crops under {opts.size}px that had to be "
               f"enlarged (softer tiles): {listed}")

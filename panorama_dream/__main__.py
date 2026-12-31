@@ -29,6 +29,10 @@ def cli():
     tiling.add_argument("photos")
     tiling.add_argument("dest")
     tiling.add_argument("--size", type=int, default=512)
+    tiling.add_argument("--crops", type=int, default=1,
+                        help="tiles per photo: 1 = the centre square; more adds wide and close-up "
+                             "crops, to train from few photos (try 6)")
+    tiling.add_argument("--seed", type=int, default=42, help="picks where close-up crops fall")
     tiling.add_argument("--overwrite", action="store_true")
 
     teaching = commands.add_parser("train", help="train a LoRA on a folder of tiles")

@@ -314,26 +314,87 @@ python -m panorama_dream download     # SD 1.5 into models/sd15
 
 ## Quick start
 
+From a folder of photos to a finished video. `mystyle` stands for your own
+made-up trigger word: use the same one throughout.
+
+**1. Put your photos in a folder.** 30–40 varied shots is ideal, but about ten
+large ones can be enough (see step 2). Leave out anything you don't want
+learned.
+
 ```bash
-# 1. photos -> square 512px tiles
-pd tiles photos/mystyle tiles/mystyle
-
-# 2. train a style LoRA (~1 hour on a BC-250),
-#    saving a snapshot every 400 updates
-pd train tiles/mystyle --word mystyle --out loras/mystyle.safetensors --every 400
-
-# 3. check the style with a couple of stills
-pd sample "mystyle, weathered stone surface" --lora loras/mystyle.safetensors
-
-# 4. copy an example scene, edit its prompt, and render 60 frames (2.5 s at 24 fps)
-cp scenes/example.toml scenes/mine.toml
-pd render scenes/mine.toml --frames 60
-
-# ...or let the camera wander around
-pd render scenes/mine.toml --wander
+mkdir -p photos/mystyle      # then copy your pictures into it
 ```
 
-The video ends up at `renders/<scene name>/<scene name>.mp4`.
+**2. Cut them into square training tiles.**
+
+```bash
+pd tiles photos/mystyle tiles/mystyle              # one centre square per photo
+pd tiles photos/mystyle tiles/mystyle --crops 6    # or: few but large photos
+```
+
+`--crops 6` gets more training out of fewer photos, but most of the extra tiles
+are much closer shots, so the style leans toward close-up detail. See
+[Few photos: `--crops`](#few-photos---crops). Look through `tiles/mystyle`
+afterwards and delete any tile that caught something unwanted.
+
+**3. Train on the tiles.** This takes about 30 minutes for 1800 updates on a
+BC-250 with the [faster torchvulkan](https://github.com/JesseCake/bc250_mesa_pytorch_acceleration),
+and about an hour with the standard one.
+
+```bash
+pd train tiles/mystyle --word mystyle --out loras/mystyle.safetensors --steps 1800 --every 300
+```
+
+**4. Check it with a few stills.** Look at the snapshots too: an earlier one can
+be better if the last copies your photos too closely. If images turn to noise
+or flat colour, training broke, whatever the loss says.
+
+```bash
+pd sample "mystyle, weathered stone surface" --lora loras/mystyle.safetensors
+pd sample "mystyle, weathered stone surface" --lora loras/mystyle-00900.safetensors
+```
+
+**5. Describe the video in a scene file.**
+
+```bash
+cp scenes/example.toml scenes/mystyle.toml
+```
+
+Edit these lines in `scenes/mystyle.toml`:
+
+```toml
+[model]
+lora = "loras/mystyle.safetensors"
+
+[prompt]
+text = "mystyle, weathered stone surface, moss, soft overcast light, detailed"
+
+[feedback]
+palette = "tiles/mystyle"   # hold the colours to all your tiles together
+```
+
+With `palette` set to the tiles, the video keeps the overall colour and contrast
+of your photos. The default, `"first"`, keeps whatever the opening frame happened
+to come out as, which can be too dark or too pale.
+
+**6. Try one second, then render the whole thing.** `--drift 3 0` is a steady pan
+to the right.
+
+```bash
+pd render scenes/mystyle.toml --drift 3 0 --frames 24 --out renders/mystyle-test
+pd render scenes/mystyle.toml --drift 3 0 --frames 384     # 16 s at 24 fps
+```
+
+The video ends up at `renders/mystyle/mystyle.mp4`. A BC-250 takes about 7.5
+seconds a frame, or 3 minutes per second of video. For a camera that wanders
+instead, use `--wander` in place of `--drift 3 0`.
+
+**7. Trim the start (optional).** With `palette` set to the tiles, the first second
+can shift in colour as it settles from the opening frame. This cuts it off:
+
+```bash
+ffmpeg -ss 1 -i renders/mystyle/mystyle.mp4 -c:v libx264 -crf 18 -pix_fmt yuv420p mystyle.mp4
+```
 
 ---
 
@@ -369,14 +430,40 @@ torch.
 ### `tiles`: photos to training tiles
 
 ```
-pd tiles PHOTOS DEST [--size 512] [--overwrite]
+pd tiles PHOTOS DEST [--size 512] [--crops 1] [--seed 42] [--overwrite]
 ```
 
 Crops the largest centred square from each photo (respecting EXIF rotation)
 and resizes it to `--size`. Tiles are numbered `0001.png`, `0002.png`, …
 with no gaps, even if a photo can't be read. It warns about photos smaller
 than the tile size, since enlarged tiles come out soft. It refuses to write
-into a folder that already has tiles unless you pass `--overwrite`.
+into a folder that already has tiles unless you pass `--overwrite`, which
+removes the numbered tiles there first.
+
+#### Few photos: `--crops`
+
+By default each photo gives one tile, its centre square. `--crops N` cuts N tiles
+from each photo instead:
+
+- **two wide ones**, the largest squares from either end of the photo, so nothing
+  at the ends is lost (one centred square if the photo is nearly square);
+- **the rest close-ups**, half that size, taken from each quarter of the photo in
+  turn. `--seed` changes where they fall.
+
+**Why use it:** a handful of photos is too little to train on, and most of a large
+photo's detail is thrown away when it's shrunk to one 512px tile. With
+`--crops 6`, nine photos become 54 tiles, and the LoRA sees the subject at two
+scales.
+
+**The trade-off:** most of the tiles are now much closer shots. The LoRA learns
+texture and small motifs well, but sees less of how the whole subject fits
+together, so its pictures tend to be close-ups too. That suits an endless surface,
+and suits a subject with a clear overall shape less. The tiles also still come
+from the same few photos, with the same light and angles, so they add less
+variety than new photos would. If you can take more photos, do that first.
+
+It needs large photos: close-ups are half the short side, so that should be at
+least 1024px. It warns if any had to be enlarged.
 
 ### `train`: train a style LoRA
 
@@ -453,8 +540,9 @@ renders/<scene>/
 ```
 
 Each frame prints the camera velocity, seconds per frame and time left. A
-frame that comes out blank (NaN or a collapsed feedback loop) prints a
-warning.
+frame that comes out blank prints a warning and is made again. After four blank
+tries in a row the render stops, and `--resume` continues from the last good
+frame. (Settled mode doesn't have this check.)
 
 ### `convert-lora`: update an older LoRA file
 
@@ -701,7 +789,8 @@ There's no need to fight colour drift in the prompt, e.g. by putting
   LoRA learns "this word means this look". Some of the style shows even
   without the word; that's normal for single-word captions. Pick a made-up
   word SD doesn't already know.
-- **Data:** 30–40 varied photos of the subject or texture works well. Crop
+- **Data:** 30–40 varied photos of the subject or texture works well. With far
+  fewer, see [`--crops`](#few-photos---crops). Crop
   out anything you don't want learned. Photos at least 512px on the short
   side give sharp tiles.
 - **Precision:** on GPUs the frozen denoiser weights are fp16 to save memory
