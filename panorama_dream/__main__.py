@@ -101,6 +101,15 @@ def cli():
     rendering.add_argument("--settle", action="store_true",
                            help="content stops changing once it is on screen; only arriving "
                                 "areas form and evolve (morph.settle)")
+    rendering.add_argument("--palette-lock", type=float, metavar="0-1",
+                           help="how firmly colour is held to the palette each frame: 1 = steady, "
+                                "0.1 = room to swing (feedback.palette_lock)")
+    rendering.add_argument("--light-lock", type=float, metavar="0-1",
+                           help="how firmly brightness and contrast are held to the palette: 1 = every "
+                                "frame equally bright, 0.1 = dark stretches stay dark (feedback.light_lock)")
+    rendering.add_argument("--band-even", type=float, metavar="0-1",
+                           help="how firmly colour is evened out within a frame: 0 = not at all "
+                                "(feedback.band_even)")
     continuation = rendering.add_mutually_exclusive_group()
     continuation.add_argument("--resume", action="store_true", help="continue an interrupted render")
     continuation.add_argument("--overwrite", action="store_true", help="discard existing frames")

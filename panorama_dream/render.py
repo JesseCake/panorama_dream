@@ -52,11 +52,12 @@ SCENE_DEFAULTS = {
     # palette: colour reference every frame is locked to, "first" (the opening
     # frame) or a folder of images (e.g. the training tiles). palette_lock 1.0
     # restores the reference's per-channel average and contrast every frame;
-    # lower lets some colour wander. band_even pulls each horizontal band of
+    # lower lets some colour wander. light_lock below 1.0 lets brightness and
+    # contrast wander while the colour balance stays held. band_even pulls each horizontal band of
     # band_rows rows toward the frame's overall colour, stopping local casts.
     # ground: plain colour the very first frame is dreamt up from.
     "feedback": {"blur": 0.4, "fill_noise": 25.0, "palette": "first", "palette_lock": 1.0,
-                 "band_rows": 64, "band_even": 0.25, "ground": [128, 128, 128]},
+                 "light_lock": 1.0, "band_rows": 64, "band_even": 0.25, "ground": [128, 128, 128]},
     "video": {"width": 1920, "height": 1080, "fps": 24, "margin": 16, "crf": 18},
     "run": {"frames": 240, "seed": 1000, "output": ""},
 }
@@ -134,7 +135,7 @@ def palette_from(setting, opening_frame):
     return colour_signature([Image.open(os.path.join(setting, name)) for name in names])
 
 
-def lock_colours(surface, signature, amount, band_rows, band_even):
+def lock_colours(surface, signature, amount, band_rows, band_even, light=1.0):
     """Hold the surface to a reference colour signature.
 
     Every pass through SD's VAE shifts colour slightly (toward magenta, and
@@ -143,11 +144,17 @@ def lock_colours(surface, signature, amount, band_rows, band_even):
     spread to the reference every frame leaves the content alone but gives the
     drift nothing to build on. Each horizontal band is then evened toward the
     frame's overall colour so no local cast can form either.
+
+    `light` is how much of the reference's brightness and contrast is imposed
+    too. Below 1 the reference is first scaled toward the frame's own, so a dark
+    stretch keeps the reference's colour balance without being lifted to match it.
     """
     pixels = numpy.asarray(surface).astype(numpy.float32)
     goal_mean, goal_spread = signature
     flat = pixels.reshape(-1, 3)
     now_mean, now_spread = flat.mean(axis=0), flat.std(axis=0) + 1e-6
+    goal_mean = goal_mean * (1 + (now_mean.mean() / max(goal_mean.mean(), 1e-6) - 1) * (1 - light))
+    goal_spread = goal_spread * (1 + (now_spread.mean() / max(goal_spread.mean(), 1e-6) - 1) * (1 - light))
     matched = (pixels - now_mean) / now_spread * goal_spread + goal_mean
     pixels += (matched - pixels) * amount
     if band_even > 0:
@@ -309,6 +316,12 @@ def execute(opts):
                 print(f"note: --{key} only affects the wander camera; add --wander to use it")
     if opts.settle:
         scene["morph"]["settle"] = True
+    for key in ("palette_lock", "light_lock", "band_even"):
+        asked = getattr(opts, key)
+        if asked is not None:  # 0 is a real choice
+            if not 0 <= asked <= 1:
+                raise SystemExit(f"--{key.replace('_', '-')} must be from 0 to 1")
+            scene["feedback"][key] = asked
     title = os.path.splitext(os.path.basename(opts.scene))[0]
     output = opts.out or scene["run"]["output"] or os.path.join("renders", title)
     surface_dir, frames_dir = os.path.join(output, "canvas"), os.path.join(output, "view")
@@ -358,6 +371,10 @@ def execute(opts):
         plain = Image.new("RGB", (wide, tall), tuple(int(c) for c in loop_cfg["ground"]))
         surface = morpher(image=plain, strength=1.0, num_inference_steps=morph_cfg["steps"],
                           generator=backends.noise_source(base_seed), **wording).images[0]
+        if loop_cfg["palette"] != "first":  # or the video would open with a flash of other colours
+            surface = lock_colours(surface, palette_from(loop_cfg["palette"], surface),
+                                   loop_cfg["palette_lock"], loop_cfg["band_rows"],
+                                   loop_cfg["band_even"], loop_cfg["light_lock"])
         keep(0, surface)
 
     opening = Image.open(os.path.join(surface_dir, "00000.png")).convert("RGB")
@@ -418,7 +435,7 @@ def execute(opts):
                              f"are kept, so --resume continues from there")
         surface = grown
         surface = lock_colours(surface, signature, loop_cfg["palette_lock"],
-                               loop_cfg["band_rows"], loop_cfg["band_even"])
+                               loop_cfg["band_rows"], loop_cfg["band_even"], loop_cfg["light_lock"])
         # carry_x/carry_y: how far the camera has gone beyond the whole pixels applied
         keep(index, surface, (carry_x, carry_y))
 

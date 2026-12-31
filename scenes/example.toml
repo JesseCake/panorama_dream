@@ -42,6 +42,7 @@ blur = 0.4
 fill_noise = 25.0
 palette = "first"  # keep colours as they are in the opening frame
 palette_lock = 1.0
+light_lock = 1.0   # lower (try 0.1) lets dark stretches stay dark
 band_rows = 64
 band_even = 0.25
 ground = [128, 128, 128]
