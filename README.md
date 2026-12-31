@@ -130,11 +130,12 @@ The script was tested on the Vulkan backend (AMD BC-250). For Vulkan, set up
 the driver side first using
 [bc250_mesa_pytorch_acceleration](https://github.com/JesseCake/bc250_mesa_pytorch_acceleration).
 
-When it finishes, it prints how to run panorama-dream. This README uses the
-shortcut:
+When it finishes, turn the environment on (once per terminal) and run any command
+from the project folder:
 
 ```bash
-alias pd="$PWD/.venv/bin/python -m panorama_dream"
+source .venv/bin/activate
+python pano-dream --help
 ```
 
 It needs Linux or macOS, Python 3.11+ with `venv` (on Debian/Ubuntu, the
@@ -149,7 +150,7 @@ installed. To set things up by hand instead, see
 Every command takes `--device`, given **before** the command name:
 
 ```bash
-pd --device rocm render scenes/mine.toml
+python pano-dream --device rocm render scenes/mine.toml
 ```
 
 > **Testing status:** panorama-dream has only been tested on the **Vulkan**
@@ -172,7 +173,7 @@ pd --device rocm render scenes/mine.toml
 Check which backends work on a machine, and which one `auto` would pick:
 
 ```bash
-pd devices
+python pano-dream devices
 ```
 
 The rest of the code never looks at the backend. Random numbers always come
@@ -277,7 +278,7 @@ the BC-250. Follow it first. In short:
    export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/<your driver>.json
    ```
 
-4. **Check.** Run `pd devices`. To prove no operation quietly falls back to
+4. **Check.** Run `python pano-dream devices`. To prove no operation quietly falls back to
    the CPU, run anything with `TORCHVULKAN_STRICT=1` set. Any fallback then
    becomes an error.
 
@@ -306,8 +307,8 @@ pip install --upgrade pip
 pip install torch ...                 # the line for your backend, from above
 # pip install torchvulkan==0.3.3      # Vulkan backend only
 pip install -r requirements.txt
-python -m panorama_dream devices      # check the backend
-python -m panorama_dream download     # SD 1.5 into models/sd15
+python pano-dream devices      # check the backend
+python pano-dream download     # SD 1.5 into models/sd15
 ```
 
 ---
@@ -328,9 +329,11 @@ mkdir -p photos/mystyle      # then copy your pictures into it
 **2. Cut them into square training tiles.**
 
 ```bash
-pd tiles photos/mystyle tiles/mystyle              # one centre square per photo
-pd tiles photos/mystyle tiles/mystyle --crops 6    # or: few but large photos
+python pano-dream tiles photos/mystyle              # one centre square per photo
+python pano-dream tiles photos/mystyle --crops 6    # or: few but large photos
 ```
+
+They're saved in `tiles/mystyle`, after the photo folder.
 
 `--crops 6` gets more training out of fewer photos, but most of the extra tiles
 are much closer shots, so the style leans toward close-up detail. See
@@ -342,16 +345,19 @@ BC-250 with the [faster torchvulkan](https://github.com/JesseCake/bc250_mesa_pyt
 and about an hour with the standard one.
 
 ```bash
-pd train tiles/mystyle --word mystyle --out loras/mystyle.safetensors --steps 1800 --every 300
+python pano-dream train tiles/mystyle --steps 1800 --every 300
 ```
+
+The folder's name becomes the trigger word, `mystyle`, and the LoRA is saved as
+`loras/mystyle.safetensors`. Use `--word` and `--out` to choose your own.
 
 **4. Check it with a few stills.** Look at the snapshots too: an earlier one can
 be better if the last copies your photos too closely. If images turn to noise
 or flat colour, training broke, whatever the loss says.
 
 ```bash
-pd sample "mystyle, weathered stone surface" --lora loras/mystyle.safetensors
-pd sample "mystyle, weathered stone surface" --lora loras/mystyle-00900.safetensors
+python pano-dream sample "mystyle, weathered stone surface" --lora loras/mystyle.safetensors
+python pano-dream sample "mystyle, weathered stone surface" --lora loras/mystyle-00900.safetensors
 ```
 
 **5. Describe the video in a scene file.**
@@ -381,20 +387,16 @@ to come out as, which can be too dark or too pale.
 to the right.
 
 ```bash
-pd render scenes/mystyle.toml --drift 3 0 --frames 24 --out renders/mystyle-test
-pd render scenes/mystyle.toml --drift 3 0 --frames 384     # 16 s at 24 fps
+python pano-dream render scenes/mystyle.toml --drift 3 0 --frames 24 --out renders/mystyle-test
+python pano-dream render scenes/mystyle.toml --drift 3 0 --frames 360     # 15 s at 24 fps
 ```
 
 The video ends up at `renders/mystyle/mystyle.mp4`. A BC-250 takes about 7.5
 seconds a frame, or 3 minutes per second of video. For a camera that wanders
 instead, use `--wander` in place of `--drift 3 0`.
 
-**7. Trim the start (optional).** With `palette` set to the tiles, the first second
-can shift in colour as it settles from the opening frame. This cuts it off:
-
-```bash
-ffmpeg -ss 1 -i renders/mystyle/mystyle.mp4 -c:v libx264 -crf 18 -pix_fmt yuv420p mystyle.mp4
-```
+If it looks soft, a wider canvas makes it much sharper, at up to twice the time per
+frame: see [A sharper video](#a-sharper-video-use-a-wider-canvas).
 
 ---
 
@@ -407,7 +409,7 @@ Global option, given before the command: `--device
 ### `devices`: which backends work here
 
 ```
-pd devices
+python pano-dream devices
 ```
 
 Lists each backend with whether it's usable on this machine, the GPU name or
@@ -417,7 +419,7 @@ aren't. The last line shows what `--device auto` would choose.
 ### `download`: Stable Diffusion 1.5 weights
 
 ```
-pd download [--dest models/sd15] [--source REPO] [--refresh]
+python pano-dream download [--dest models/sd15] [--source REPO] [--refresh]
 ```
 
 Fetches SD 1.5 (fp16 weights, configs, tokenizer; about 2 GB) from Hugging
@@ -430,15 +432,32 @@ torch.
 ### `tiles`: photos to training tiles
 
 ```
-pd tiles PHOTOS DEST [--size 512] [--crops 1] [--seed 42] [--overwrite]
+python pano-dream tiles PHOTOS [DEST] [--size 512] [--crops 1] [--view PX] [--seed 42] [--overwrite]
 ```
 
 Crops the largest centred square from each photo (respecting EXIF rotation)
-and resizes it to `--size`. Tiles are numbered `0001.png`, `0002.png`, …
+and resizes it to `--size`. `DEST` is `tiles/<photo folder's name>` unless you give
+one. Tiles are numbered `0001.png`, `0002.png`, …
 with no gaps, even if a photo can't be read. It warns about photos smaller
 than the tile size, since enlarged tiles come out soft. It refuses to write
 into a folder that already has tiles unless you pass `--overwrite`, which
 removes the numbered tiles there first.
+
+| Option | Default | Higher | Lower |
+|---|---|---|---|
+| `--crops N` | `1` | more tiles from each photo, but they overlap more and add less that's new | fewer tiles; 1 just crops the photo to fit |
+| `--view PX` | off | a wider view: smaller motifs, more of the pattern in each tile | a closer view: larger motifs and more texture, but soft below `--size` |
+| `--size PX` | `512` | tiles for training at a higher resolution; slower and needs more memory | smaller tiles with less detail; SD 1.5 works best at 512 |
+| `--seed N` | `42` | *not a scale:* any other number cuts the tiles from different spots | |
+
+How each photo is cut up:
+
+| You have | Use | Each photo gives |
+|---|---|---|
+| Plenty of photos | *nothing* (the default) | one tile: the centre square, just cropped to fit |
+| A few large photos | `--crops 6` | 6 tiles: wide shots and close-ups mixed |
+| A few large photos, and you want one steady scale | `--crops 12 --view 800` | 12 close-ups, all the same size |
+| Plenty of photos, but taken from too far away | `--view 1500` | one closer tile, from a random spot |
 
 #### Few photos: `--crops`
 
@@ -462,19 +481,38 @@ and suits a subject with a clear overall shape less. The tiles also still come
 from the same few photos, with the same light and angles, so they add less
 variety than new photos would. If you can take more photos, do that first.
 
+#### Close-ups at one scale: `--view`
+
+`--crops` on its own mixes wide shots and close-ups, so the LoRA learns the
+subject at two sizes. `--view PX` cuts every tile from a square `PX` photo pixels
+wide instead, spread evenly over each photo:
+
+```bash
+python pano-dream tiles photos/mystyle tiles/mystyle-close --crops 12 --view 800
+```
+
+**Why use it:** for a steady close view, as if wandering over the surface. It
+also makes motifs larger, which helps on a [wider canvas](#a-sharper-video-use-a-wider-canvas),
+where everything looks smaller.
+
+**Choosing `PX`:** smaller is closer. Below `--size` the tiles have to be enlarged and
+come out soft, and photos that aren't quite in focus go soft sooner. The LoRA
+never sees more than one tile's worth of the subject at a time, so go too close and it
+learns texture but not how the pattern fits together.
+
 It needs large photos: close-ups are half the short side, so that should be at
 least 1024px. It warns if any had to be enlarged.
 
 ### `train`: train a style LoRA
 
 ```
-pd train TILES --word WORD --out FILE.safetensors [options]
+python pano-dream train TILES [--word WORD] [--out FILE.safetensors] [options]
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--word` | (required) | trigger word, used as every tile's caption |
-| `--out` | (required) | output LoRA file |
+| `--word` | the tiles folder's name | trigger word, used as every tile's caption |
+| `--out` | `loras/<tiles folder's name>.safetensors` | output LoRA file. The default name won't replace a LoRA that's already there; a name you give will |
 | `--every N` | 0 | also save a snapshot every N updates (`FILE-00400.safetensors`, …) |
 | `--epochs` | 10 | passes over the data |
 | `--repeats` | 10 | times each tile is seen per pass |
@@ -486,6 +524,10 @@ pd train TILES --word WORD --out FILE.safetensors [options]
 | `--text-lr` | 5e-5 | text-encoder adapter learning rate |
 | `--loss-scale` | 4096 | starting loss scale, adjusted as it trains; 1 turns it off (always off on the CPU, which trains in fp32) |
 | `--max-skips` | 20 | give up after this many unusable updates in a row |
+| `--progress-check` / `--no-progress-check` | on | score the training on a fixed test every 100 updates (see [Is it going wrong?](#is-it-going-wrong)) |
+| `--learning-check` / `--no-learning-check` | on | warn if gradients vanish or explode, or nothing changes |
+| `--preview` / `--no-preview` | off | paint a test picture with every snapshot |
+| `--overfit-check` / `--no-overfit-check` | off | keep a tenth of the tiles out of training, to notice memorising |
 | `--size` | 512 | training resolution |
 | `--seed` | 42 | random seed |
 | `--base` | `models/sd15` | SD 1.5 weights |
@@ -497,11 +539,44 @@ The log reports progress every 20 updates. Each save prints
 `SAVED OK <n>/<total>`. If the weights ever contain NaN or inf, it prints
 `SAVE REFUSED` and stops, rather than writing a broken file.
 
+#### Is it going wrong?
+
+The loss printed at each update can't tell you much. It jumps between about 0.03
+and 0.6 depending on how much noise that update happened to use, and it can look
+healthy while the LoRA is ruined. These checks look for trouble in better ways:
+
+| Check | Default | What it does | Turn it on or off when |
+|---|---|---|---|
+| **Progress score** `--progress-check` | on | tests the same tiles with the same noise every 100 updates, so scores can be compared. Lower is better. Warns if it's worse than at the start, or well above its best | off to save a few seconds per check |
+| **Learning check** `--learning-check` | on | warns if there are no gradients, if they grow to 10 times their usual size, or if the LoRA stops changing | off only if it bothers you; it costs almost nothing |
+| **Test pictures** `--preview` | off | paints a picture of the trigger word with every snapshot, saved beside it (`mystyle-00300.png`). Warns if it's blank, looks like noise, or is far blurrier than your tiles | on for long runs, or a new GPU, driver or PyTorch. Needs `--every` to be any use before the end |
+| **Overfitting check** `--overfit-check` | off | keeps about a tenth of the tiles (2 to 8) out of training and scores those too. Warns if they get worse twice running | on when you have plenty of varied photos. Needs at least 10 tiles |
+
+```bash
+python pano-dream train tiles/mystyle --steps 2400 --every 300 --preview
+```
+
+They only warn, with a line starting `WARNING`, and never stop or change the
+training. The one exception is `--overfit-check`, since the tiles it hides
+aren't learned from. With crops from the same few photos it's only a rough guide,
+because hidden tiles can overlap ones it has seen.
+
+**What usually goes wrong:**
+
+| Sign | Likely cause | Try |
+|---|---|---|
+| Updates discarded, over and over | numbers too big for 16-bit, or a GPU fault | a lower `--lr`; on a BC-250, [check the GPU voltage](https://github.com/JesseCake/hermes_supernova_bc250#rare-wrong-results-finding-a-gpu-voltage-fault) |
+| No gradient, or nothing changes | gradients rounding down to zero | leave `--loss-scale` on |
+| Progress score climbs | learning rate too high | halve `--lr`, or use an earlier snapshot |
+| Test picture is blurry, blank or noise | training has broken, even if the loss looks fine | use an earlier snapshot; suspect the GPU, driver or PyTorch backend |
+| Hidden tiles get worse; pictures copy your photos | too many updates for too few tiles | an earlier snapshot, fewer `--steps`, or more photos |
+| Odd objects turn up in pictures | something unwanted in a few tiles | look through the tiles and delete those |
+
 ### `sample`: still test images
 
 ```
-pd sample "PROMPT" [--lora FILE] [--lora-scale 1.0] [--count 2] [--seed 1000]
-          [--steps 20] [--guidance 7.0] [--negative "..."] [--dest samples]
+python pano-dream sample "PROMPT" [--lora FILE] [--lora-scale 1.0] [--count 2] [--seed 1000]
+                         [--steps 20] [--guidance 7.0] [--negative "..."] [--dest samples]
 ```
 
 Writes `samples/<lora name or base>-<seed>.png`, one per seed. Compare the
@@ -511,9 +586,10 @@ to judge a LoRA.
 ### `render`: the panorama
 
 ```
-pd render SCENE.toml [--frames N] [--out DIR] [--drift VX VY | --wander]
-          [--speed MIN MAX] [--cruise MIN MAX] [--ramp MIN MAX] [--pause MIN MAX]
-          [--settle] [--resume | --overwrite]
+python pano-dream render SCENE.toml [--frames N] [--out DIR] [--drift VX VY | --wander]
+                         [--speed MIN MAX] [--cruise MIN MAX] [--ramp MIN MAX] [--pause MIN MAX]
+                         [--settle] [--light-lock 0-1] [--palette-lock 0-1] [--band-even 0-1]
+                         [--resume | --overwrite]
 ```
 
 | Option | Meaning |
@@ -526,6 +602,9 @@ pd render SCENE.toml [--frames N] [--out DIR] [--drift VX VY | --wander]
 | `--cruise MIN MAX` | wander: seconds at top speed in each direction |
 | `--ramp MIN MAX` | wander: seconds to speed up, and to slow down |
 | `--pause MIN MAX` | wander: seconds stopped between journeys |
+| `--light-lock 0-1` | how firmly brightness is held: higher makes every frame equally bright, lower lets dark stretches stay dark (see [Letting colour swing](#letting-colour-swing)) |
+| `--palette-lock 0-1` | how firmly colour is held to the palette: higher is steadier, lower lets it swing (see [Letting colour swing](#letting-colour-swing)) |
+| `--band-even 0-1` | how firmly colour is evened out within each frame: higher is more uniform, lower allows light and dark areas |
 | `--resume` | continue an interrupted render from its last frame |
 | `--overwrite` | delete existing frames and start again |
 | `--settle` | nothing changes once it's in view; new surface is painted out of sight (see [Settled mode](#settled-mode)) |
@@ -547,7 +626,7 @@ frame. (Settled mode doesn't have this check.)
 ### `convert-lora`: update an older LoRA file
 
 ```
-pd convert-lora OLD.safetensors NEW.safetensors --alpha 16 [--rank 32]
+python pano-dream convert-lora OLD.safetensors NEW.safetensors --alpha 16 [--rank 32]
 ```
 
 Rewrites a LoRA from another trainer, or one with mixed key naming, in this
@@ -565,6 +644,48 @@ are rejected, so a typo can't go unnoticed. Paths may start with `~`.
 Two examples are included. `scenes/example.toml` has every setting written
 out, with a steady drift. `scenes/example_wander.toml` sets only what differs
 for a wandering camera.
+
+#### Writing your own
+
+A TOML file is plain text: `[section]` headings with `name = value` lines under
+them. Copy an example, or start with only what you want to change:
+
+```toml
+# scenes/mystyle.toml: anything after a # is a note to yourself
+[model]
+lora = "loras/mystyle.safetensors"
+
+[prompt]
+text = "mystyle, weathered stone surface, moss"   # words and paths go in quotes
+
+[canvas]
+width = 896               # numbers don't
+height = 512
+
+[camera]
+drift_x = 6.0             # a steady pan to the right
+drift_y = 0.0
+
+[feedback]
+palette = "tiles/mystyle"
+ground = [45, 50, 70]     # lists go in square brackets
+
+[run]
+frames = 360
+```
+
+```bash
+python pano-dream render scenes/mystyle.toml
+```
+
+- **Keep each setting under its own heading.** `width` belongs in `[canvas]` for the
+  surface SD paints, and in `[video]` for the finished video.
+- **Write each heading once.** Two `[camera]` sections in one file is an error.
+- **The file's name is the scene's name.** `mystyle.toml` renders to
+  `renders/mystyle/mystyle.mp4`, unless `[run]` `output` says otherwise.
+- **Command-line options win** over the file, for that run only. That's handy for a
+  quick test: `--frames 24 --out renders/test`.
+- **Paths are relative to where you run the command,** normally the project folder.
 
 The tables below give each setting's default, what it does, and how changing
 it shows up in the video.
@@ -585,12 +706,104 @@ it shows up in the video.
 | `negative` | `""` | Things to steer away from, e.g. `"blurry, text, watermark, cartoon"`. |
 | `guidance` | `7.0` | How literally SD follows the prompt (classifier-free guidance). 5–6 is looser and more varied; 8–10 is stricter, with more contrast. Very high values look harsh. |
 
+#### Getting the prompt right
+
+**How to write one.** SD 1.5 responds better to short phrases with commas than to
+sentences, and the words at the front count most. A good order is:
+
+1. **your trigger word**, exactly as you trained it
+2. **what it is:** `ornate woven rug`
+3. **colours and motifs you want to see:** `dark navy, orange, cream flowers and branches`
+4. **material:** `wool pile`
+5. **the view and light:** `flat overhead view, soft light`
+
+```toml
+[prompt]
+text = "mystyle, ornate woven rug, dark navy, orange, cream flowers, wool pile, flat overhead view"
+negative = "blurry, 3d render, text, watermark, furniture, room, person, rug edge, fringe"
+guidance = 7.0
+```
+
+- **Describe a surface, not a scene.** The same prompt paints every frame, so
+  "a rug in a living room" keeps trying to paint a living room. Name the texture
+  and what's on it.
+- **Say what you want, not what you don't.** SD ignores "no" and "without", and
+  "no people" may well add some. Put `person` in `negative` instead.
+- **Use `negative` for what keeps turning up:** things that end the surface (`edge`,
+  `border`, `frame`), things around it (`floor`, `room`), and flaws (`blurry`, `text`).
+- **Keep it under about 50 words.** SD 1.5 reads 77 tokens (word pieces) and
+  ignores the rest.
+
+**Test with stills first.** They take seconds, where a render takes minutes. Keep the
+seed the same and change one thing at a time, so any difference comes from your
+change:
+
+```bash
+python pano-dream sample "mystyle, ornate woven rug, wool pile" --lora loras/mystyle.safetensors --seed 1000
+python pano-dream sample "mystyle, ornate woven rug, wool pile, cream flowers" --lora loras/mystyle.safetensors --seed 1000
+```
+
+Then try 24 frames. In a render each frame grows out of the last, so it can
+settle into patterns that a still never shows.
+
+| What you see | Try |
+|---|---|
+| It ignores your style | put the trigger word first; raise `lora_scale` to 1.1; shorten the rest of the prompt |
+| It copies your photos too closely | lower `lora_scale` to 0.7, or use an earlier training snapshot |
+| It ignores part of the prompt | move that part nearer the front; raise `guidance` to 8 or 9 |
+| Harsh, over-coloured or burnt | lower `guidance` to 5 or 6 |
+| One motif takes over | take it out of the prompt, or add it to `negative`; name others you want |
+| The surface comes to an end or shows a room | add `edge, border, floor, room` to `negative` |
+| Too plain or empty | name more motifs; raise `morph.strength` a little |
+| It changes too fast to follow | lower `morph.strength`; that's motion, not the prompt |
+| Colours are wrong overall | set `palette` to your tiles; colour words only steer what's painted, and the palette decides the overall balance |
+
+These are starting points rather than rules: every LoRA responds a bit differently.
+
 ### `[canvas]`: the working surface
 
 | Setting | Default | Description |
 |---|---|---|
-| `width` | `512` | Width of the surface SD paints, in px. Use multiples of 8. SD 1.5 is trained at 512. |
-| `height` | `512` | Height of the surface, in px. A wider surface (e.g. 768×432) suits 16:9 video better, since less is cropped and it's enlarged less. It costs roughly proportionally more time per frame. |
+| `width` | `512` | Width of the surface SD paints, in px. Use multiples of 64. SD 1.5 is trained at 512. |
+| `height` | `512` | Height of the surface, in px. Use multiples of 64. |
+
+#### A sharper video: use a wider canvas
+
+If the video looks soft, widen the canvas before anything else. The video only
+shows part of the surface: the edge still being painted is hidden, and a square
+has to lose its top and bottom to fill a 16:9 frame. What's left of 512×512 is
+about 431×242 px, enlarged 4.5 times to reach 1080p.
+
+For a sideways pan with the default `reach_x` and `margin`:
+
+| `width` × `height` | Shown in the video | Enlarged to 1080p | Time per frame (BC-250) | Same pace as 3 px/frame at 512 |
+|---|---|---|---|---|
+| 512 × 512 | 431 × 242 | 4.5× | 7.5 s | 3 |
+| 768 × 448 | 687 × 386 | 2.8× | 10.6 s | 5 |
+| 896 × 512 | 815 × 458 | 2.4× | 14.2 s | 6 |
+
+```toml
+[canvas]
+width = 896
+height = 512
+
+[camera]
+drift_x = 6.0
+drift_y = 0.0
+```
+
+- **You don't need to retrain.** A LoRA trained on 512 px tiles works on a wider
+  canvas.
+- **Raise the drift too,** as in the last column. The view is wider, so the same
+  drift looks slower.
+- **You see more at once,** so each motif looks smaller. To bring them back up,
+  train on closer views with [`--view`](#close-ups-at-one-scale---view).
+- **Don't go too far.** SD 1.5 learned from 512 px pictures and starts repeating
+  itself on much larger ones. That's fine for patterns and textures, but not
+  for a subject that should appear once.
+- **It's a different picture.** Changing the canvas changes the noise, so the same
+  seed gives a new panorama. An existing render can't be widened with
+  `--resume`.
 
 ### `[camera]`: how the view moves
 
@@ -642,9 +855,10 @@ they come into view (see [Settled mode](#settled-mode)).
 | `blur` | `0.4` | Px of softening applied before each frame is re-imagined. Feedback loops tend to harden small artefacts into lines and stripes, and a touch of blur stops that. 0.4–0.9 is the useful range; above that, the picture loses crispness. 0 turns it off. |
 | `fill_noise` | `25.0` | Spread of the noise that seeds newly uncovered pixels around the surface's average colour. Higher gives the fill more texture to start from; lower gives it a flatter, calmer start. |
 | `palette` | `"first"` | The colour reference every frame is locked to. `"first"` uses the opening frame, so colours stay as they first appeared. A folder of images (e.g. `"tiles/mystyle"`) locks to your training photos' colours instead. See [Colour stability](#colour-stability). |
-| `palette_lock` | `1.0` | How fully the palette is restored each frame. 1.0 holds colour rock-steady, and is recommended. 0.5 lets colour wander a little. 0 turns the lock off, and renders will drift (typically toward pink/magenta). |
+| `palette_lock` | `1.0` | How fully the palette is restored each frame. 1.0 holds colour rock-steady, and is recommended. Try about 0.1 to let it swing (see [Letting colour swing](#letting-colour-swing)). 0 turns the lock off, and renders will drift (typically toward pink/magenta). |
+| `light_lock` | `1.0` | How firmly brightness and contrast are held to the palette. 1.0 makes every frame equally bright; about 0.1 lets dark stretches stay dark while the colour balance stays held. No effect if `palette_lock` is 0. |
 | `band_rows` | `64` | Height in px of the horizontal bands used for local colour evening. |
-| `band_even` | `0.25` | How strongly each band's colour is pulled toward the frame's overall colour each frame. This stops a cast forming in one region, e.g. near a leading edge. 0 turns it off. |
+| `band_even` | `0.25` | How strongly each band's colour is pulled toward the frame's overall colour each frame. This stops a cast forming in one region, e.g. near a leading edge. Higher is more uniform; lower lets areas differ. 0 turns it off. |
 | `ground` | `[128, 128, 128]` | RGB colour of the plain image the very first frame is dreamt up from. It nudges the opening frame's overall tone and, with `palette = "first"`, the colours of the whole render. |
 
 ### `[video]`: the output
@@ -697,7 +911,7 @@ into frames at the video's `fps`, so a journey lasts just as long at 24 fps as
 at 60 fps. Try different timings without editing the scene:
 
 ```bash
-pd render scenes/mine.toml --wander --cruise 6 15 --pause 1 3
+python pano-dream render scenes/mine.toml --wander --cruise 6 15 --pause 1 3
 ```
 
 While the camera is at rest, nothing new is uncovered, so the frontier fill
@@ -770,7 +984,8 @@ alone, renders turn pink within a few seconds of video.
 
 1. **One VAE trip per frame.** The frontier fill passes its result to the
    morph pass in latent form, halving the drift at its source.
-2. **Colour lock (`palette`, `palette_lock`).** After each frame, every
+2. **Colour lock (`palette`, `palette_lock`).** After each frame, including the
+   opening one if `palette` is a folder, every
    channel's average and contrast are restored to the reference palette.
    Content isn't touched, only the overall balance, so the drift has nothing
    to build on. In testing, the overall colour balance stayed identical to
@@ -780,6 +995,52 @@ alone, renders turn pink within a few seconds of video.
 
 There's no need to fight colour drift in the prompt, e.g. by putting
 `pink, magenta` in the negative prompt.
+
+### Letting colour swing
+
+By default every frame is held to the same average colour, brightness and
+contrast. That stops the drift, but it also lifts a naturally dark stretch until
+it's as bright as the rest. To let the picture move through light and dark, ease
+off the brightness and keep the colour held:
+
+```bash
+python pano-dream render scenes/mystyle.toml --light-lock 0.1 --band-even 0.1
+```
+
+| Option | Default | Higher (towards 1) | Lower (towards 0) |
+|---|---|---|---|
+| `--light-lock` | `1.0` | every frame has the same brightness and contrast | dark stretches stay dark and bright ones stay bright, with the palette's colour balance still held; 0 has no limit and can fade to black |
+| `--band-even` | `0.25` | each horizontal band is pulled to the frame's overall colour: flatter and more uniform from top to bottom | bands can differ, so one part can be darker or warmer; a colour cast can also build up there |
+| `--palette-lock` | `1.0` | the palette's colour balance is held firmly | the colours themselves can swing, and lean pinker; 0 has no limit and will drift away |
+
+`--light-lock` and `--palette-lock` are about change **over time**;
+`--band-even` is about differences **within a frame**. Each overrides the setting of the
+same name in the scene file. Starting points:
+
+| For | `--light-lock` | `--band-even` | `--palette-lock` |
+|---|---|---|---|
+| Steady (the default) | 1.0 | 0.25 | 1.0 |
+| A gentle swing in brightness | 0.3 | 0.15 | 1.0 |
+| A strong swing in brightness | 0.1 | 0.1 | 1.0 |
+| Brightness and colour both swinging | 0.1 | 0.05 | 0.2 |
+
+These are estimates from the measurements below, not from finished renders. Try 48
+frames before a long one.
+
+The locks are applied every frame, so they're stronger than the numbers suggest.
+This is how far the average settles from the palette if something pushes it by 2
+levels (out of 255) every frame:
+
+| Setting | `light_lock`: pushed darker | `palette_lock`: pushed redder |
+|---|---|---|
+| 1.0 | 0 | 0 |
+| 0.5 | 2.5 | 1.5 |
+| 0.1 | 19 | 13.5 |
+| 0.05 | 34 | 28.5 |
+
+So 0.5 looks almost the same as 1.0, and the interesting range is about 0.05 to
+0.3. The VAE itself pushes every frame a little darker and toward magenta, so with
+a low `light_lock` expect the picture to lean dark, and with a low `palette_lock`, pink.
 
 ---
 
@@ -876,7 +1137,7 @@ uncanny. Three ways to blend them are planned:
 
 | Symptom | Cause and fix |
 |---|---|
-| `--device X is not available: ...` | That backend's PyTorch build or driver is missing. The message says what to check. Run `pd devices`, and see [Choosing a backend](#choosing-a-backend). |
+| `--device X is not available: ...` | That backend's PyTorch build or driver is missing. The message says what to check. Run `python pano-dream devices`, and see [Choosing a backend](#choosing-a-backend). |
 | `auto` picked `cpu` though there's a GPU | The installed PyTorch build doesn't match the GPU (e.g. the CPU build on an NVIDIA machine, or torchvulkan not installed). Reinstall torch for your backend. |
 | `Failed to initialize Vulkan with error code -9` | Wrong Vulkan driver file. Check `ls /usr/share/vulkan/icd.d/` and set `VK_DRIVER_FILES` to your GPU's driver manifest. |
 | Vulkan: `VK_ERROR_DEVICE_LOST`, and the kernel log shows `ring gfx timeout` | A GPU job ran past the driver's watchdog and the GPU was reset. It recovers by itself. It was seen once on a BC-250, at the end of a long render, and the rerun was fine. Continue an interrupted render with `--resume`. If it keeps happening, check GPU temperatures and clocks. |
@@ -897,14 +1158,16 @@ uncanny. Three ways to blend them are planned:
 
 ```
 panorama-dream/
+  pano-dream      what you run: python pano-dream <command>
   panorama_dream/
-    __main__.py   command line
+    __main__.py   the commands and their options
     device.py     backend selection (cuda/rocm/xpu/mps/vulkan/cpu), random sources
     models.py     building SD 1.5 pipelines, loading and merging LoRAs
     lorafile.py   reading, writing and converting LoRA files
     fetch.py      downloading SD 1.5
     tiles.py      photos -> training tiles
     train.py      LoRA training
+    checks.py     signs that training is going wrong
     sample.py     still test images
     motion.py     camera motion (drift, wander)
     lookahead.py  settled mode: painting new surface in blocks out of view
