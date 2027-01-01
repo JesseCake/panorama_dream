@@ -39,6 +39,8 @@ photos ──tiles──▶ 512px tiles ──train──▶ style LoRA ──re
 16. [Project layout](#project-layout)
 17. [Licences](#licences)
 
+What changed, why, and the tests behind it: [CHANGELOG.md](CHANGELOG.md).
+
 ---
 
 ## How it works
@@ -53,27 +55,59 @@ trigger word strengthens it further in a prompt.
 
 ### The panorama (render)
 
-The working **surface** is a fixed-size window (512×512 by default) onto an
-imaginary endless plane. Each frame:
+There's no big picture being scrolled past. The renderer keeps one **surface** (the canvas,
+512×512 by default), and every frame is made by sliding that surface along a little and having
+SD repaint it. Each result is the starting point for the next frame, which is why patterns
+carry on, grow and change.
 
-1. **Camera moves.** The camera's velocity for this frame comes from the
-   motion mode (constant drift, or wandering journeys).
-2. **Slide.** The surface content moves the opposite way by whole pixels.
-   Fractions of a pixel carry over to the next frame.
-3. **Fill the frontier.** The uncovered sliver is seeded with soft noise,
-   then inpainted under a soft gradient mask that reaches a set distance in
-   from the leading edge(s). The new surface blends into the old, with no
-   hard seam.
-4. **Morph.** A light img2img pass re-imagines the whole surface so existing
-   detail keeps evolving. The fill hands its result to this pass in latent
-   form, so each frame makes only one trip through the VAE.
-5. **Colour lock.** Each channel's average and contrast are restored to a
-   reference palette, so colour can't drift through the feedback loop.
-6. **Video frame.** The still-forming edges are left out, the window is
-   offset by the camera's leftover sub-pixel position, and the result is
-   scaled to 1920×1080.
+```
+opening frame
+      │
+      ▼
+┌─▶ slide ─▶ prepare ─▶ paint the new edge ─▶ repaint it all ─▶ correct colours ─┬─▶ video frame
+│                                                                                │
+└────────────────────────── the surface for the next frame ◀─────────────────────┘
+```
 
-When the render finishes, ffmpeg turns the frames into an H.264 MP4.
+**Before the first frame.** SD dreams up an opening picture from your prompt, starting from one
+plain colour (`ground`). The colours to hold on to are measured from that picture, or from a
+folder of your photos (`palette`).
+
+**Then, for every frame:**
+
+1. **Move the camera.** The motion mode (steady drift, or wandering) gives this frame's speed
+   and direction.
+2. **Slide the surface** the opposite way by whole pixels; fractions carry over to the next
+   frame. This uncovers a thin empty sliver at the leading edge, which is filled with a plain
+   starting colour and soft noise.
+3. **Prepare it for painting.** The surface is softened very slightly (`blur`), which stops small
+   flaws from building up. If they're switched on, `grain` adds fine specks for SD to turn into
+   crisp texture, and `blobs` tints the new edge with patches of colour that become
+   [bold shapes](#bold-shapes).
+4. **Paint the new edge.** SD paints the leading edge through a soft mask: strongest at the
+   outside, fading to nothing `reach_x` / `reach_y` pixels in. New surface blends into old with
+   no seam.
+5. **Repaint everything, gently.** A light img2img pass over the whole surface lets what's
+   already there keep evolving. This is the morphing, set by `[morph] strength`.
+6. **Check it.** If a frame comes out blank, it's painted again, up to four tries in all.
+7. **Correct the colours.** Small shifts would pile up over hundreds of frames, so the
+   overall colour and contrast are brought back to the palette (`palette_lock`). Optionally,
+   `undo_tint` first removes the slight tint each repaint adds, and `edge_light` /
+   `edge_colour` bring the new edge into line with the rest.
+8. **Save the video frame.** The part still forming is cropped off, and the rest is scaled to
+   1920×1080. The uncropped surface is saved too, and goes back to step 1.
+
+**New surface is painted many times before you see it.** The hidden edge is as wide as the
+mask's reach plus a small margin. With a reach of 128 px and a speed of 6 px per frame, each
+new part gets about 21 passes while it's out of view. See
+[Match the edge to the speed](#match-the-edge-to-the-speed).
+
+**When the last frame is done,** ffmpeg turns them all into an H.264 MP4. Since every surface is
+saved, `--resume` can carry on from the last one, after an interruption or to make a finished
+video longer (raise `frames` first).
+
+This is the default, morphing way of working. [Settled mode](#settled-mode) works differently:
+it paints finished blocks ahead of the camera and doesn't change them afterwards.
 
 ---
 
@@ -666,6 +700,9 @@ height = 512
 drift_x = 6.0             # a steady pan to the right
 drift_y = 0.0
 
+[growth]
+reach_x = 128             # about 21 times the speed: see "Match the edge to the speed"
+
 [feedback]
 palette = "tiles/mystyle"
 ground = [45, 50, 70]     # lists go in square brackets
@@ -774,13 +811,13 @@ shows part of the surface: the edge still being painted is hidden, and a square
 has to lose its top and bottom to fill a 16:9 frame. What's left of 512×512 is
 about 431×242 px, enlarged 4.5 times to reach 1080p.
 
-For a sideways pan with the default `reach_x` and `margin`:
+For a sideways pan at the same pace on screen, with the default `margin`:
 
-| `width` × `height` | Shown in the video | Enlarged to 1080p | Time per frame (BC-250) | Same pace as 3 px/frame at 512 |
-|---|---|---|---|---|
-| 512 × 512 | 431 × 242 | 4.5× | 7.5 s | 3 |
-| 768 × 448 | 687 × 386 | 2.8× | 10.6 s | 5 |
-| 896 × 512 | 815 × 458 | 2.4× | 14.2 s | 6 |
+| `width` × `height` | `drift_x` | `reach_x` | Shown in the video | Enlarged to 1080p | Time per frame (BC-250) |
+|---|---|---|---|---|---|
+| 512 × 512 | 3 | 64 | 431 × 242 | 4.5× | 7.5 s |
+| 768 × 448 | 5 | 104 | 647 × 364 | 3.0× | 10.6 s |
+| 896 × 512 | 6 | 128 | 751 × 422 | 2.6× | 14.2 s |
 
 ```toml
 [canvas]
@@ -790,12 +827,17 @@ height = 512
 [camera]
 drift_x = 6.0
 drift_y = 0.0
+
+[growth]
+reach_x = 128
 ```
 
 - **You don't need to retrain.** A LoRA trained on 512 px tiles works on a wider
   canvas.
-- **Raise the drift too,** as in the last column. The view is wider, so the same
+- **Raise the drift too,** as in the table. The view is wider, so the same
   drift looks slower.
+- **Raise `reach_x` along with the drift.** This one is easy to miss, and it can spoil a
+  long render: see [Match the edge to the speed](#match-the-edge-to-the-speed).
 - **You see more at once,** so each motif looks smaller. To bring them back up,
   train on closer views with [`--view`](#close-ups-at-one-scale---view).
 - **Don't go too far.** SD 1.5 learned from 512 px pictures and starts repeating
@@ -828,13 +870,58 @@ settings below. `reach_x`/`reach_y` aren't used then.
 
 | Setting | Default | Description |
 |---|---|---|
-| `reach_x` | `64` | How far (px) the soft fill mask reaches in from a left or right leading edge. Larger gives new surface more room to blend in and settle, but more of the edge must be trimmed from the video. |
-| `reach_y` | `16` | Same for a top or bottom leading edge. For wandering cameras, set it equal to `reach_x` (e.g. both 48), since any edge can lead. |
+| `reach_x` | `64` | How far (px) the soft fill mask reaches in from a left or right leading edge. **Set it to about 21 times the horizontal speed** (see [below](#match-the-edge-to-the-speed)). Higher gives new surface more time to form, but hides more of the edge from the video; lower shows more, but new surface can come out plain. |
+| `reach_y` | `16` | Same for a top or bottom leading edge, and the vertical speed. For wandering cameras, set it equal to `reach_x`, since any edge can lead. |
 | `strength` | `0.85` | How freely the frontier is invented. Lower makes new surface follow the noisy seed more closely; 1.0 invents it completely. |
 | `steps` | `20` | Diffusion steps for the fill. More steps add a little detail but take proportionally longer. |
+| `fill_from` | `"frame"` | The colour new surface starts from: the average of the whole `"frame"`, or, place by place, of the finished surface beside the `"edge"`. On carpet it made no visible difference, as the repaint covers it. `"edge"` is meant for subjects with a top and a bottom, and hasn't been tested on one yet. |
+| `blobs` | `0.0` | How many uneven blobs of colour to seed for each canvas-width of travel, on average. More gives more bold shapes; 0 is off. 5 worked well. See [Bold shapes](#bold-shapes). |
+| `blob_strength` | `0.4` | How hard each frame pulls toward the blobs while they're out of view, from 0 to 1. Higher keeps more of the blob's own colour and outline. |
+| `blob_size` | `[40, 110]` | The smallest and largest blob radius, in canvas px. Each blob is also stretched and given a wobbly outline. |
 | `ahead` | `192` | *settle:* px of ready-made surface kept beyond every edge of the view. It's the space new blocks are painted in, out of sight. Larger means fewer, bigger blocks, but a larger working buffer (view + 2 × ahead each way). |
 | `renew_at` | `48` | *settle:* when the ready-made surface on any side has shrunk to this many px, everything unpainted is painted. Each block is then about `ahead − renew_at` px deep. Raise it for very fast cameras, so a block is always ready in time. |
 | `refine` | `1` | *settle:* light tidying passes over each new block (at `morph.strength`) before it's seen. 0 for the raw first pass; 2 or more for smoother, more resolved blocks. |
+
+#### Match the edge to the speed
+
+New surface isn't painted in one go. It forms over many frames as it crosses the soft
+edge, so what counts is how many passes it gets there:
+
+**passes = reach ÷ speed**, and about **21** is a good target.
+
+| Speed (px/frame) | `reach` for about 21 passes |
+|---|---|
+| 1 | 24 |
+| 2 | 40 |
+| 3 | 64 |
+| 4 | 84 |
+| 6 | 128 |
+| 8 | 168 |
+
+With too few passes, new surface can arrive plain, with no motifs in it. Each frame
+grows from the last, so a plain patch can stay plain and spread. The palette
+lock then pushes everything else the opposite way to keep the average right, and the
+colours can turn neon. The same scene, 896 × 512 at 6 px/frame, from the same frame:
+
+| | `reach_x = 64` (11 passes) | `reach_x = 128` (21 passes) |
+|---|---|---|
+| What grew | a big plain magenta patch, and the rest turned green | flowers and branches |
+| Plain patches | 38% of the picture | 13% |
+| Strongly vivid colour | 18% | 0.1% |
+
+- **If it looks neon, check this before the colour settings.** Loosening
+  `palette_lock` in that scene calmed the colours, but the plain patch stayed and the
+  picture went very dark.
+- **Use each direction's own speed:** `reach_x` for sideways, `reach_y` for up and down.
+  For a wandering camera, use its top speed for both.
+- **Fast pans need a wide edge,** and all of it is hidden from the video. Above about 8
+  px/frame, use a wider canvas or slow down.
+- **21 comes from one test subject.** Large, bold motifs may like more.
+- **It helps, but it isn't a guarantee.** Another run with a 21-pass edge still grew large
+  plain areas after 3 seconds, so check a test of about 120 frames before a long render.
+- **You may like what it does.** That run went on to 360 frames, and its plain areas passed
+  through and gave way to new patterns. It became our favourite. These numbers measure
+  how close the video stays to your photos, not how good it looks.
 
 ### `[morph]`: keeping the surface alive
 
@@ -853,12 +940,19 @@ they come into view (see [Settled mode](#settled-mode)).
 | Setting | Default | Description |
 |---|---|---|
 | `blur` | `0.4` | Px of softening applied before each frame is re-imagined. Feedback loops tend to harden small artefacts into lines and stripes, and a touch of blur stops that. 0.4–0.9 is the useful range; above that, the picture loses crispness. 0 turns it off. |
-| `fill_noise` | `25.0` | Spread of the noise that seeds newly uncovered pixels around the surface's average colour. Higher gives the fill more texture to start from; lower gives it a flatter, calmer start. |
+| `fill_noise` | `25.0` | Spread of the noise that seeds newly uncovered pixels around the surface's average colour. Higher gives the fill more texture to start from; lower gives it a flatter, calmer start. It's softened before use, so its effect is small: 25 ends up as about 2 levels out of 255. |
 | `palette` | `"first"` | The colour reference every frame is locked to. `"first"` uses the opening frame, so colours stay as they first appeared. A folder of images (e.g. `"tiles/mystyle"`) locks to your training photos' colours instead. See [Colour stability](#colour-stability). |
 | `palette_lock` | `1.0` | How fully the palette is restored each frame. 1.0 holds colour rock-steady, and is recommended. Try about 0.1 to let it swing (see [Letting colour swing](#letting-colour-swing)). 0 turns the lock off, and renders will drift (typically toward pink/magenta). |
-| `light_lock` | `1.0` | How firmly brightness and contrast are held to the palette. 1.0 makes every frame equally bright; about 0.1 lets dark stretches stay dark while the colour balance stays held. No effect if `palette_lock` is 0. |
+| `light_lock` | `1.0` | How firmly brightness and contrast are held to the palette. 1.0 makes every frame equally bright; 0.25 lets dark stretches stay dark without the whole video turning gloomy; 0.1 goes darker still. The colour balance stays held throughout. No effect if `palette_lock` is 0. |
+| `undo_tint` | `0.0` | How much of the slight purple tint each repaint adds is taken back before the palette lock acts. 1.0 takes back all of it; 0 is off. See [Less work for the palette lock](#less-work-for-the-palette-lock). |
+| `tint_area` | `256` | Size in px of the areas `undo_tint` works in. Higher is smoother and dreamier; lower keeps separate areas' colours further apart, but turns blotchy (64 did). |
+| `grain` | `0.0` | Fine light and dark specks added before each repaint, which SD turns into fresh texture. Higher is crisper, with more shimmer; 0 is off. 8 gave crisp wool. See [Keeping texture crisp](#keeping-texture-crisp). |
+| `grain_at_edge` | `1.0` | How much of the grain reaches surface that's still growing. 1 is all of it, 0 is none. It made little difference in testing. |
+| `sharpen` | `0.0` | Sharpens the surface before each repaint. Higher is crisper, but it builds up and can set into ridges and bright outlines. 0 is off; `grain` is usually the better choice. |
+| `edge_light` | `0.0` | How far new surface is brought to the brightness of the rest, each frame, while it's still growing out of view. Higher matches it more closely; 0 is off. 0.3 worked well. See [An even picture from edge to edge](#an-even-picture-from-edge-to-edge). |
+| `edge_colour` | `0.0` | The same for its overall colour tone. Keep it lower than `edge_light`, since higher also mutes bold new colours. 0.1 helped a little; 0 is off. |
 | `band_rows` | `64` | Height in px of the horizontal bands used for local colour evening. |
-| `band_even` | `0.25` | How strongly each band's colour is pulled toward the frame's overall colour each frame. This stops a cast forming in one region, e.g. near a leading edge. Higher is more uniform; lower lets areas differ. 0 turns it off. |
+| `band_even` | `0.25` | How strongly each band's colour is pulled toward the frame's overall colour each frame. This stops a cast forming in one region, e.g. near a leading edge. Higher is more uniform; lower lets areas differ. 0 turns it off, which suits subjects with separate areas, such as sky above ground (see [Tuning for your subject](#tuning-for-your-subject)). |
 | `ground` | `[128, 128, 128]` | RGB colour of the plain image the very first frame is dreamt up from. It nudges the opening frame's overall tone and, with `palette = "first"`, the colours of the whole render. |
 
 ### `[video]`: the output
@@ -1004,7 +1098,7 @@ it's as bright as the rest. To let the picture move through light and dark, ease
 off the brightness and keep the colour held:
 
 ```bash
-python pano-dream render scenes/mystyle.toml --light-lock 0.1 --band-even 0.1
+python pano-dream render scenes/mystyle.toml --light-lock 0.25 --band-even 0.1
 ```
 
 | Option | Default | Higher (towards 1) | Lower (towards 0) |
@@ -1020,12 +1114,16 @@ same name in the scene file. Starting points:
 | For | `--light-lock` | `--band-even` | `--palette-lock` |
 |---|---|---|---|
 | Steady (the default) | 1.0 | 0.25 | 1.0 |
-| A gentle swing in brightness | 0.3 | 0.15 | 1.0 |
-| A strong swing in brightness | 0.1 | 0.1 | 1.0 |
-| Brightness and colour both swinging | 0.1 | 0.05 | 0.2 |
+| A gentle swing in brightness | 0.25 | 0.1 | 1.0 |
+| Dark and moody | 0.1 | 0.1 | 1.0 |
 
-These are estimates from the measurements below, not from finished renders. Try 48
-frames before a long one.
+On a dark rug scene whose photos average 101 for brightness, `--light-lock 0.25`
+settled around 79 and `0.1` around 62.
+
+**Go gently with `--palette-lock`.** It holds brightness as well as colour, so lowering
+it also weakens `--light-lock`. At 0.2 with a light lock of 0.1, the same scene sank to
+about 35, close to black in places. If you lower one, raise the other. Try 48 frames
+before a long render.
 
 The locks are applied every frame, so they're stronger than the numbers suggest.
 This is how far the average settles from the palette if something pushes it by 2
@@ -1041,6 +1139,131 @@ levels (out of 255) every frame:
 So 0.5 looks almost the same as 1.0, and the interesting range is about 0.05 to
 0.3. The VAE itself pushes every frame a little darker and toward magenta, so with
 a low `light_lock` expect the picture to lean dark, and with a low `palette_lock`, pink.
+
+### Less work for the palette lock
+
+Each repaint adds a little purple, and the palette lock takes it back out of the whole
+frame. New surface hasn't picked up that purple yet, so it can come out brown.
+`undo_tint` takes the tint back only where it was added, and mostly leaves new surface
+alone:
+
+```toml
+[feedback]
+undo_tint = 1.0
+tint_area = 256
+```
+
+With the palette lock at 1.0 this softens the brown at first, though it came back after
+about 2 seconds in our test. With `palette_lock = 0.1` as well, the brown was gone for
+the 20 frames we tried, but the picture was darker and flatter.
+
+### An even picture from edge to edge
+
+If your style naturally paints darker than your photos, new surface arrives dark. The
+palette lock then lifts the whole frame a little to make up for it, on every frame. Surface
+that has been on screen longest has been lifted most, so the trailing side ends up much
+brighter than the leading edge.
+
+`edge_light` and `edge_colour` bring new surface into line before it can be seen, so the
+lock has less to make up for:
+
+```toml
+[feedback]
+edge_light = 0.3
+edge_colour = 0.1
+```
+
+| Average brightness | Leading edge | Trailing side |
+|---|---|---|
+| Both off | 59 | 103 |
+| `edge_light = 0.3` | 82 | 88 |
+| `edge_light = 0.3`, `edge_colour = 0.1` | 79 | 88 |
+
+- **The growing strip is adjusted as a whole,** so its own lights, darks and colours stay,
+  and surface already in view isn't touched.
+- **Leave them off for subjects that really do get darker or lighter** as you travel, or
+  that difference will be evened out too.
+
+### Keeping texture crisp
+
+Every repaint loses a little fine texture, so wool, bark or stone can go soft after a few
+seconds. `grain` gives SD something to turn into new texture:
+
+```toml
+[feedback]
+grain = 8.0
+```
+
+| `grain` | What to expect |
+|---|---|
+| 0 | soft and dreamlike, with texture coming and going |
+| 4 | somewhere between (not tested) |
+| 8 | crisp tufts within about 5 frames, then steady |
+
+- **It shimmers.** The grain is new on every frame, so fine texture sparkles gently as it
+  moves. We like it. For a calmer surface, use less.
+- **The large shapes carry on,** but details within them come out differently, so a
+  render with grain isn't a sharper copy of the one without.
+
+### Bold shapes
+
+Each frame carries on from the last, so a picture that turns to thin stems and branches tends
+to stay that way. `blobs` keeps starting something bigger:
+
+```toml
+[growth]
+blobs = 5
+blob_strength = 0.4
+blob_size = [40, 110]
+```
+
+Now and then a blob of colour is seeded just beyond the leading edge, at a random place, with
+a random size and a wobbly outline. They come irregularly, sometimes alone and sometimes in a
+cluster. Each frame tints the growing surface toward them, and SD repaints over the top, so
+what comes into view is a leaf, a petal or a patch of something rather than a flat blob.
+Nothing is tinted once it's in view.
+
+The colours come from your `palette` photos (or the opening frame, with `"first"`), taken
+evenly across the hues they contain and made a little richer. A rare blue gets as much chance
+as a common orange.
+
+In a 72-frame rug test, the colourful part of the newer half went from 22% to 46%, at the same
+overall brightness. `edge_colour` was also off in that test, as it can mute bold new colours.
+
+- **Still too thin or plain:** raise `blobs` first, then `blob_size`.
+- **Shapes look stuck on:** lower `blob_strength`.
+- **They only appear where new surface grows out of view,** so they need a moving camera and a
+  `reach_x` / `reach_y` wide enough to work in.
+
+### Tuning for your subject
+
+Nothing here is specific to one kind of picture, but different subjects want different
+settings. Everything was tuned on carpet, so treat the other rows as places to start:
+
+| Subject | Examples | Start with |
+|---|---|---|
+| All-over pattern | carpet, moss, bark, pebbles, coral | the defaults |
+| Pattern with light and dark stretches | dark rugs, forest floor, night city from above | `light_lock` 0.25, `band_even` 0.1 |
+| Large separate areas | coastline, fields from above | `light_lock` 0.25, `band_even` 0, `palette_lock` 0.5 |
+| A top and a bottom | skyline, landscape, reef seen side-on | `band_even` 0, and pan sideways only (`drift_y = 0`) |
+
+- **`band_even` works against anything with a top and a bottom.** It pulls each
+  horizontal band toward the whole frame's colour, every frame, so sky and ground
+  slowly wash together.
+- **`palette_lock` assumes any part of your subject has a similar mix of colours.** If a long
+  stretch is all sea, the lock pushes the rest the other way to make up for it.
+
+**Tune in this order,** changing one thing at a time:
+
+1. **The prompt,** with [stills](#getting-the-prompt-right).
+2. **Canvas and speed,** then [the edge to match](#match-the-edge-to-the-speed).
+3. **24 frames,** to check the opening look and brightness.
+4. **About 120 frames.** Trouble in the feedback loop often takes 5 seconds to show, so a
+   one-second test can look perfect and still go wrong later.
+5. **The full render.**
+
+To retry from partway with new settings, copy the frames up to that point (both
+`canvas/` and `view/`) into a new folder, and render there with `--out` and `--resume`.
 
 ---
 
@@ -1146,6 +1369,12 @@ uncanny. Three ways to blend them are planned:
 | Images washed out, flat grey with streaks | The LoRA is applied at double strength: an older file without strength baked in. Run `convert-lora`, or set `lora_scale = 0.5`. |
 | `only N of M ... LoRA layers loaded` | The file's key names don't match what diffusers expects. Run `convert-lora`. |
 | Renders turn pink or purple | The colour lock is off or weakened. Set `palette_lock = 1.0`. |
+| Large plain patches, or neon colours a few seconds in | New surface isn't getting enough passes. Set `reach_x` / `reach_y` to about 21 times the speed: see [Match the edge to the speed](#match-the-edge-to-the-speed). |
+| The leading edge is darker than the rest | Set `edge_light = 0.3`: see [An even picture from edge to edge](#an-even-picture-from-edge-to-edge). |
+| Texture goes soft after a few seconds | Set `grain = 8`: see [Keeping texture crisp](#keeping-texture-crisp). |
+| Only thin lines and branches, no bold shapes | Set `blobs = 5`, and `edge_colour = 0` if it's on: see [Bold shapes](#bold-shapes). |
+| The video gets very dark | `light_lock` or `palette_lock` is too low. Try `light_lock = 0.25` with `palette_lock = 1.0`. |
+| Sky and ground, or other areas, wash together | Set `band_even = 0`. |
 | Lines or stripes harden over time | Raise `feedback.blur` a little (0.6–0.9). |
 | Surface barely changes | Raise `morph.strength`. If it changes too much, lower it. |
 | `SAVE REFUSED` / `GIVING UP` during training | The weights hit NaN or inf. Lower `--lr` / `--text-lr`, and check the tiles aren't corrupt. |
@@ -1171,6 +1400,7 @@ panorama-dream/
     sample.py     still test images
     motion.py     camera motion (drift, wander)
     lookahead.py  settled mode: painting new surface in blocks out of view
+    blobs.py      uneven blobs of colour that start bold shapes
     render.py     the panorama renderer
   scenes/
     example.toml          every setting written out, steady drift

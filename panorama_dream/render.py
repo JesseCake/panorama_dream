@@ -9,7 +9,6 @@ morphing. A colour steadier stops casts building up through the feedback.
 Settings come from a scene file (TOML); see scenes/example.toml and the README.
 """
 
-import math
 import os
 import shutil
 import subprocess
@@ -21,6 +20,7 @@ from PIL import Image, ImageFilter
 
 from . import device as backends
 from . import models
+from . import blobs as blobbing
 from . import lookahead, motion
 
 RESTING = 0.05  # px/frame: slower than this on both axes counts as standing still
@@ -44,7 +44,12 @@ SCENE_DEFAULTS = {
     # painted in blocks out of view: `ahead` px of ready-made surface is kept
     # beyond every edge, a block is painted when it shrinks to `renew_at` px,
     # and each block gets `refine` light tidying passes before it is seen
-    "growth": {"reach_x": 64, "reach_y": 16, "strength": 0.85, "steps": 20,
+    # blobs: how many uneven patches of colour to seed per canvas travelled (0 = off),
+    # blob_strength: how hard each frame pulls toward them, blob_size: radius range (px)
+    # fill_from: colour new surface starts from, the average of the whole "frame"
+    # or, place by place, of the finished surface beside the "edge"
+    "growth": {"reach_x": 64, "reach_y": 16, "strength": 0.85, "steps": 20, "fill_from": "frame",
+               "blobs": 0.0, "blob_strength": 0.4, "blob_size": [40, 110],
                "ahead": 192, "renew_at": 48, "refine": 1},
     # light re-imagining each frame. settle = false: the whole surface keeps
     # morphing. settle = true: content never changes once it is in view
@@ -55,9 +60,17 @@ SCENE_DEFAULTS = {
     # lower lets some colour wander. light_lock below 1.0 lets brightness and
     # contrast wander while the colour balance stays held. band_even pulls each horizontal band of
     # band_rows rows toward the frame's overall colour, stopping local casts.
+    # undo_tint: how much of the tint each repaint adds is taken back, in areas of
+    # about tint_area px. Small areas hold on to blotches that would have melted away
+    # sharpen, grain: crispness given back before each repaint, which softens texture.
+    # grain_at_edge: how much of the grain reaches surface that's still growing. Less
+    # lets large plain shapes form before the texture is added.
+    # edge_light, edge_colour: how far new surface is brought to the brightness and the
+    # overall colour tone of the rest, each frame, while it's still growing out of view.
     # ground: plain colour the very first frame is dreamt up from.
     "feedback": {"blur": 0.4, "fill_noise": 25.0, "palette": "first", "palette_lock": 1.0,
-                 "light_lock": 1.0, "band_rows": 64, "band_even": 0.25, "ground": [128, 128, 128]},
+                 "light_lock": 1.0, "undo_tint": 0.0, "tint_area": 256,
+                 "sharpen": 0.0, "grain": 0.0, "grain_at_edge": 1.0, "edge_light": 0.0, "edge_colour": 0.0, "band_rows": 64, "band_even": 0.25, "ground": [128, 128, 128]},
     "video": {"width": 1920, "height": 1080, "fps": 24, "margin": 16, "crf": 18},
     "run": {"frames": 240, "seed": 1000, "output": ""},
 }
@@ -74,6 +87,8 @@ def read_scene(scene_file):
             if key not in merged[section]:
                 raise SystemExit(f"{scene_file}: unknown setting {section}.{key}")
             merged[section][key] = value
+    if merged["growth"]["fill_from"] not in ("frame", "edge"):
+        raise SystemExit(f'{scene_file}: growth.fill_from must be "frame" or "edge"')
     for section, key in (("model", "base"), ("model", "lora"), ("feedback", "palette"), ("run", "output")):
         value = merged[section][key]
         if isinstance(value, str) and value.startswith("~"):
@@ -87,13 +102,41 @@ def direction_of(value):
 
 # ------------------------------------------------------------- picture helpers
 
-def slide_surface(surface, move_x, move_y, chance, noise_spread):
+def smoothed(line, sigma=32):
+    """Soften a line of colours along its length, without darkening the ends."""
+    reach = 3 * sigma
+    weights = numpy.exp(-0.5 * (numpy.arange(-reach, reach + 1) / sigma) ** 2)
+    padded = numpy.pad(line, ((reach, reach), (0, 0)), mode="symmetric")
+    return numpy.stack([numpy.convolve(channel, weights / weights.sum(), mode="valid")
+                        for channel in padded.T], axis=1)
+
+
+def colours_beside(pixels, move_x, move_y, reach_x, reach_y):
+    """Colours for new surface to start from: those of the finished surface just
+    behind the growing edge, place by place along it, so that sky grows from sky
+    and ground from ground. Returns a picture-sized array."""
+    tall, wide, _channels = pixels.shape
+    start = numpy.broadcast_to(pixels.reshape(-1, 3).mean(axis=0), pixels.shape).copy()
+    if move_y and reach_y:
+        strip = pixels[-2 * reach_y:-reach_y] if move_y < 0 else pixels[reach_y:2 * reach_y]
+        start[:] = smoothed(strip.mean(axis=0))[None, :]
+    if move_x and reach_x:
+        strip = pixels[:, -2 * reach_x:-reach_x] if move_x < 0 else pixels[:, reach_x:2 * reach_x]
+        uncovered = slice(wide + move_x - 16, None) if move_x < 0 else slice(0, move_x + 16)
+        start[:, uncovered] = smoothed(strip.mean(axis=1))[:, None]
+        if not move_y:
+            start[:] = smoothed(strip.mean(axis=1))[:, None]
+    return start
+
+
+def slide_surface(surface, move_x, move_y, chance, noise_spread, average=None):
     """Move the surface content by whole pixels. The uncovered sliver is
-    filled with soft noise around the surface's average colour, giving the
-    inpainter neutral ground to build on."""
+    filled with soft noise around `average` (by default the whole surface's
+    average colour), giving the inpainter neutral ground to build on."""
     pixels = numpy.asarray(surface)
     tall, wide, _channels = pixels.shape
-    average = pixels.reshape(-1, 3).mean(axis=0)
+    if average is None:
+        average = pixels.reshape(-1, 3).mean(axis=0)
     speckle = numpy.clip(chance.normal(average, noise_spread, pixels.shape), 0, 255).astype(numpy.uint8)
     result = numpy.array(Image.fromarray(speckle).filter(ImageFilter.GaussianBlur(4)))
     rows_from, rows_to = ((slice(0, tall - move_y), slice(move_y, tall)) if move_y >= 0
@@ -125,14 +168,18 @@ def colour_signature(pictures):
     return stacked.mean(axis=0), stacked.std(axis=0)
 
 
-def palette_from(setting, opening_frame):
+def palette_pictures(setting, opening_frame):
     if setting == "first":
-        return colour_signature([opening_frame])
+        return [opening_frame]
     names = sorted(name for name in os.listdir(setting)
                    if os.path.splitext(name)[1].lower() in {".png", ".jpg", ".jpeg", ".webp"})
     if not names:
         raise SystemExit(f"feedback.palette: no images in {setting}")
-    return colour_signature([Image.open(os.path.join(setting, name)) for name in names])
+    return [Image.open(os.path.join(setting, name)) for name in names]
+
+
+def palette_from(setting, opening_frame):
+    return colour_signature(palette_pictures(setting, opening_frame))
 
 
 def lock_colours(surface, signature, amount, band_rows, band_even, light=1.0):
@@ -162,6 +209,64 @@ def lock_colours(surface, signature, amount, band_rows, band_even, light=1.0):
         for first_row in range(0, pixels.shape[0], band_rows):
             chunk = pixels[first_row:first_row + band_rows]
             chunk += (overall - chunk.reshape(-1, 3).mean(axis=0)) * band_even
+    return Image.fromarray(numpy.clip(pixels, 0, 255).round().astype(numpy.uint8))
+
+
+def undo_tint(before, after, mask, amount, cell):
+    """Take back the overall tint one repaint added, place by place.
+
+    Every repaint shifts colour slightly (toward magenta, and darker). Comparing
+    the surface before and after shows how much, in each area of about `cell` px;
+    smaller changes are the picture evolving, and are kept. New surface under the
+    mask has nothing to be compared with, so it's left as it was painted.
+    """
+    was = numpy.asarray(before).astype(numpy.float32)
+    now = numpy.asarray(after).astype(numpy.float32)
+    tall, wide, _channels = was.shape
+    known = (numpy.ones((tall, wide), dtype=numpy.float32) if mask is None
+             else 1 - numpy.asarray(mask).astype(numpy.float32) / 255)
+    cells = (max(1, wide // cell), max(1, tall // cell))
+
+    def broad(layer):
+        return numpy.asarray(Image.fromarray(layer, "F").resize(cells, Image.BOX)
+                             .resize((wide, tall), Image.BICUBIC))
+
+    weight = numpy.maximum(broad(known), 1e-3)
+    for channel in range(3):
+        tint = broad((now[..., channel] - was[..., channel]) * known) / weight
+        now[..., channel] -= tint * known * amount
+    return Image.fromarray(numpy.clip(now, 0, 255).round().astype(numpy.uint8))
+
+
+def freshen(surface, sharpen, grain, chance, mask=None, at_edge=1.0):
+    """Give the repaint something crisp to work from. Every pass loses a little
+    fine texture: `sharpen` lifts what's left, and `grain` adds fine light and
+    dark specks (no colour) for SD to turn into new texture."""
+    if sharpen > 0:
+        surface = surface.filter(ImageFilter.UnsharpMask(radius=2, percent=round(100 * sharpen), threshold=0))
+    if grain > 0:
+        pixels = numpy.asarray(surface).astype(numpy.float32)
+        specks = chance.normal(0, grain, pixels.shape[:2] + (1,))
+        if mask is not None and at_edge < 1:
+            growing = numpy.sqrt(numpy.asarray(mask).astype(numpy.float32) / 255)[..., None]
+            specks *= 1 - growing * (1 - at_edge)
+        pixels += specks
+        surface = Image.fromarray(numpy.clip(pixels, 0, 255).round().astype(numpy.uint8))
+    return surface
+
+
+def match_edge(surface, mask, light_amount, colour_amount):
+    """Bring the growing edge toward the overall brightness and colour tone of the
+    finished surface, as a whole, so its own lights, darks and colours stay. New
+    surface that arrives darker or yellower would otherwise make the palette lock
+    push everything the other way, a little every frame."""
+    pixels = numpy.asarray(surface).astype(numpy.float32)
+    growing = numpy.sqrt(numpy.asarray(mask).astype(numpy.float32) / 255)[..., None]
+    edge = numpy.maximum((pixels * growing).sum(axis=(0, 1)) / max(growing.sum(), 1e-6), 1.0)
+    rest = numpy.maximum((pixels * (1 - growing)).sum(axis=(0, 1)) / max((1 - growing).sum(), 1e-6), 1.0)
+    light = numpy.clip(rest.mean() / edge.mean(), 0.5, 2.0) - 1
+    tone = numpy.clip((rest / rest.mean()) / (edge / edge.mean()), 0.67, 1.5) - 1
+    pixels *= 1 + (light * light_amount + tone * colour_amount) * growing
     return Image.fromarray(numpy.clip(pixels, 0, 255).round().astype(numpy.uint8))
 
 
@@ -382,8 +487,16 @@ def execute(opts):
     print("palette: " + ("opening frame" if loop_cfg["palette"] == "first" else loop_cfg["palette"])
           + f", average RGB {numpy.round(signature[0]).astype(int).tolist()}")
     camera = motion.from_scene(camera_cfg, base_seed, scene["video"]["fps"])
+    blobs = (blobbing.Blobs(grow_cfg["blobs"], grow_cfg["blob_strength"], grow_cfg["blob_size"],
+                            blobbing.vivid_colours(palette_pictures(loop_cfg["palette"], opening)),
+                            (wide, tall), base_seed) if grow_cfg["blobs"] > 0 else None)
+    past_x = past_y = 0.0
     for _unused in range(1, first):  # on resume, replay the path up to where it stopped
-        next(camera)
+        vel_x, vel_y = next(camera)
+        past_x, past_y = past_x + vel_x, past_y + vel_y
+        if blobs:
+            blobs.move(int(past_x), int(past_y))
+        past_x, past_y = past_x - int(past_x), past_y - int(past_y)
     if camera_cfg["mode"] == "drift":
         print(f"camera: drift ({camera_cfg['drift_x']}, {camera_cfg['drift_y']}) px/frame")
     else:
@@ -401,7 +514,10 @@ def execute(opts):
         carry_x -= whole_x
         carry_y -= whole_y
 
-        surface = slide_surface(surface, -whole_x, -whole_y, chance, loop_cfg["fill_noise"])
+        start_colour = (colours_beside(numpy.asarray(surface), -whole_x, -whole_y,
+                                       grow_cfg["reach_x"], grow_cfg["reach_y"])
+                        if grow_cfg["fill_from"] == "edge" else None)
+        surface = slide_surface(surface, -whole_x, -whole_y, chance, loop_cfg["fill_noise"], start_colour)
         heading = (direction_of(vel_x) if abs(vel_x) >= RESTING else 0,
                    direction_of(vel_y) if abs(vel_y) >= RESTING else 0)
         # a whole-pixel step always uncovers a sliver, even while easing to a stop
@@ -412,6 +528,15 @@ def execute(opts):
             if heading not in masks:
                 masks[heading] = frontier_mask(wide, tall, *heading,
                                                grow_cfg["reach_x"], grow_cfg["reach_y"])
+        surface = freshen(surface, loop_cfg["sharpen"], loop_cfg["grain"],
+                          numpy.random.default_rng([base_seed, index]),
+                          masks.get(heading), loop_cfg["grain_at_edge"])
+        if blobs:
+            blobs.move(whole_x, whole_y)
+            if heading in masks:
+                growing = numpy.sqrt(numpy.asarray(masks[heading]).astype(numpy.float32) / 255)
+                tinted = blobs.tint(numpy.asarray(surface).astype(numpy.float32), growing)
+                surface = Image.fromarray(numpy.clip(tinted, 0, 255).round().astype(numpy.uint8))
         for attempt in range(TRIES):
             # the same noise first, since a one-off GPU fault won't repeat; then other noise
             fresh = 0 if attempt < 2 else attempt * 1_000_003
@@ -433,6 +558,11 @@ def execute(opts):
         else:
             raise SystemExit(f"frame {index + 1} stayed blank after {TRIES} tries; the frames before it "
                              f"are kept, so --resume continues from there")
+        if loop_cfg["undo_tint"] > 0:
+            grown = undo_tint(surface, grown, masks.get(heading), loop_cfg["undo_tint"],
+                              loop_cfg["tint_area"])
+        if (loop_cfg["edge_light"] > 0 or loop_cfg["edge_colour"] > 0) and heading in masks:
+            grown = match_edge(grown, masks[heading], loop_cfg["edge_light"], loop_cfg["edge_colour"])
         surface = grown
         surface = lock_colours(surface, signature, loop_cfg["palette_lock"],
                                loop_cfg["band_rows"], loop_cfg["band_even"], loop_cfg["light_lock"])
