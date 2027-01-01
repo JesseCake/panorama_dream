@@ -1,5 +1,7 @@
 # panorama-dream
 
+![A close view of a woven surface: pink flowers on teal beside a crimson band with cream vines](docs/flowers.jpg)
+
 Teach Stable Diffusion 1.5 a visual style from a handful of your own photos,
 then film a camera gliding over an endless surface painted in that style.
 New surface keeps forming at the edge the camera travels toward, and
@@ -11,6 +13,14 @@ switch, `--device`, chooses the backend: NVIDIA (CUDA), AMD (ROCm), Intel
 just the CPU. By default it picks the best one available. It was developed on
 an AMD BC-250 through Vulkan, a GPU that ROCm doesn't support (see
 [bc250_mesa_pytorch_acceleration](https://github.com/JesseCake/bc250_mesa_pytorch_acceleration)).
+
+| | |
+|---|---|
+| ![Red flowers between teal leaves on dark wool](docs/leaves.jpg) | ![Teal and orange shapes weaving together beside a red flower](docs/weave.jpg) |
+
+*Three moments from one unbroken 45-second video, at 36, 18 and 43 seconds. The style was learned
+from photos of a patterned rug. Main settings: 896×512 canvas, `drift_x = 6`, `reach_x = 128`,
+`grain = 8`, `blobs = 5`, `edge_light = 0.3`, `undo_tint = 1` and `light_lock = 0.25`.*
 
 ```
 photos ──tiles──▶ 512px tiles ──train──▶ style LoRA ──render──▶ frames ──▶ MP4
@@ -96,6 +106,11 @@ folder of your photos (`palette`).
    `edge_colour` bring the new edge into line with the rest.
 8. **Save the video frame.** The part still forming is cropped off, and the rest is scaled to
    1920×1080. The uncropped surface is saved too, and goes back to step 1.
+
+![The whole canvas, with the part shown in the video outlined and the still-forming edge darkened on the right](docs/canvas.jpg)
+
+*The whole canvas for one frame. The video shows the part inside the white box. Right of the
+dashed line, new surface is still forming.*
 
 **New surface is painted many times before you see it.** The hidden edge is as wide as the
 mask's reach plus a small margin. With a reach of 128 px and a speed of 6 px per frame, each
@@ -1402,6 +1417,7 @@ panorama-dream/
     lookahead.py  settled mode: painting new surface in blocks out of view
     blobs.py      uneven blobs of colour that start bold shapes
     render.py     the panorama renderer
+  docs/           pictures for this README
   scenes/
     example.toml          every setting written out, steady drift
     example_wander.toml   wandering camera

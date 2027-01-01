@@ -148,6 +148,7 @@ full-strength palette lock, which stretches each colour channel's contrast every
 - README: matching the edge to the speed, tuning for your subject, what order to tune in,
   measured brightness settings in place of estimates, and more troubleshooting.
 - README: how a frame is made, step by step, including the newer settings.
+- README: stills from the 45-second video, and a picture of the whole canvas.
 - This changelog.
 
 ### Ideas not tried yet
